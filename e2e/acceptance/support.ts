@@ -6,6 +6,7 @@ import type { Browser, Cookie } from "@e2e-dev/web"
 import type { App, Locator, Screen } from "e2e"
 import { expect } from "e2e"
 
+import { pauseVerdict } from "../../apps/hq/scripts/e2e-pause.mjs"
 import { uniqueId } from "../support/unique"
 import { workRepoOf } from "./work-repo"
 
@@ -29,27 +30,51 @@ import { workRepoOf } from "./work-repo"
 // in one run (two targets, or a retry) is refused by `claimRun` below, before it writes anything.
 //
 // SIGN-INS. hq limits sign-ins to 5 per minute and counts the ones that succeed too (HTTP 429
-// with `x-retry-after`). One run of the twelve journeys makes these, in any order:
+// with `x-retry-after`). One run of the fifteen journeys makes these, in any order:
 //   founderClient()                       1  memoised for the worker (see there): brain, proposals,
-//                                            slack, spend, app-approvals, app-digest, app-runner
-//                                            and the three work journeys all share it
+//                                            slack, spend, app-approvals, app-digest, app-runner,
+//                                            the three work journeys and the three autonomy and
+//                                            readiness journeys all share it
 //   app-shell (the app's sign-in form)    2  one wrong password, one right
 //   proposals (browser, /admin/login)     1
 //   app-approvals, app-digest, app-runner,
 //   work-pipeline, work-decisions,
-//   work-reopen                           0  each starts from the founder's session cookie in the
+//   work-reopen, autonomy-policy,
+//   autonomy-pause, readiness             0  each starts from the founder's session cookie in the
 //                                            browser (openAppAsFounder), which founderClient holds
 //   review                                0
-// That is 4, under the limit of 5, so a run does not have to wait (the three work journeys add
-// none: they run as the agent's key, which signs nothing in, and as that one founder session).
-// Two runs less than a minute apart add up. If a browser did not accept the injected cookie,
-// openAppAsFounder falls back to signInThroughApp in each of the six app journeys: up to 18 more
-// submits (6 journeys, 3 tries each), usually 6, and the run is then slower. signInFounder and
+// That is 4, under the limit of 5, so a run does not have to wait (the six journeys of Phases 4
+// and 5 add none: they run as the agent's key, which signs nothing in, and as that one founder
+// session). Two runs less than a minute apart add up. If a browser did not accept the injected
+// cookie, openAppAsFounder falls back to signInThroughApp in each of the nine app journeys: up to
+// 27 more submits (9 journeys, 3 tries each), usually 9, and the run is then slower. signInFounder and
 // signInThroughApp wait out a 429 for the time hq names; the proposals journey's /admin/login
 // sign-in (Phase 1, unchanged) does NOT, so a run that exceeds the limit can still fail there, and
-// which journey meets the 429 first is the runner's order, not fixed. The six app journeys never
+// which journey meets the 429 first is the runner's order, not fixed. The nine app journeys never
 // sign out: their cookie is the session founderClient keeps; only app-shell (which signs in for
 // itself) signs out.
+//
+// WHAT THE PHASE 5 JOURNEYS SPEND, on a real org (rows in hq can never be deleted):
+//   attempts   hq counts every attempt of any kind and status against the policy's attempts per UTC
+//              day (40 by default): autonomy-pause makes 2 (fakeAgent's investigation and fix),
+//              autonomy-policy and readiness make none. The work journeys make 2, 3 and 2.
+//   readiness  hq keeps results for at most 5 repos, and a repo's results stay for good (no row of
+//              hq can be deleted): the readiness journey records ONE fixed repo, READINESS_REPO, so
+//              the first run on a database takes one of the five slots for ever and every later run
+//              reuses it (results are append-only, the newest win). It counts the repos first and
+//              fails, saying so, when its repo is new and the five are taken (it never lowers the
+//              cap). Each run attests one check no earlier run attested (an attestation lasts 30
+//              days and a probe result cannot undo it): four runs in 30 days, see
+//              READINESS_ATTEST_ORDER (the two undo checks are never attested by a script).
+//   policy     autonomy-policy saves two versions (its change and the restoring one); it restores
+//              only its own change (the version it saved, never a co-founder's), and the other
+//              journeys save no policy. Every journey ends with agents running.
+//   spacing    wait at least 60 seconds between two runs (hq allows 5 sign-ins a minute, one per
+//              run) and count the org's attempts for the UTC day first: no operation of hq reports
+//              the day's count, hq refuses a start past the cap, and the suite makes 10.
+//   pause      autonomy-pause pauses all agents for a few seconds with a note that carries the run's
+//              tag, and lifts only a pause with that note (see endAutonomy); any other pause is a
+//              founder's, is never lifted, and is reported.
 //
 //   FACTORY_ACCEPTANCE=1   the switch: without it the journeys skip, so a plain `pnpm e2e` never
 //                          touches a real org (they spend, grant and open pull requests)
@@ -916,4 +941,425 @@ export async function endWork(
     )
   }
   throw new AggregateError(causes, cleanup, causes.length > 0 ? { cause: causes[0] } : undefined)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Phase 5 journeys (autonomy-policy, autonomy-pause, readiness): the autonomy policy, the kill
+// switch and readiness, driven as the founder and as the agent's key.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The hash `get_autonomy_policy.decisionsHash` has while the founders' decisions are the shipped
+ * ones (`FOUNDER_DECISIONS`, pinned in apps/hq `policy/decisions.test.ts`). It is a second literal
+ * on purpose: flipping a decision changes hq's hash, and these journeys then fail until someone
+ * edits it too, so a flip is never silent on an org.
+ */
+export const DECIDED_HASH = "b4db50d3991f9454d86de162a8ec78504baad2344f562e64e46bdc03e34a11dc"
+
+/** Policy values as hq reads them (the keys the journeys touch; the rest passes through). */
+export interface PolicyFacts {
+  autonomy: Record<string, string>
+  tiers: {
+    tier1: { paths: string[]; checks: string }
+    tier2: {
+      paths: string[]
+      journeys: { id: string; name: string; paths: string[] }[]
+      checks: string
+    }
+    tier3: { checks: string }
+  }
+  attempts: { perItem: number; perDay: number; turnLimit: number; timeoutMinutes: number }
+  flags: {
+    autoDispatch: boolean
+    autoMergeByPolicy: boolean
+    defaultAfterTimeout: boolean
+    defaultAfterMinutes: number
+  }
+  [key: string]: unknown
+}
+
+/** What `get_autonomy_policy` says (the fields the journeys read). */
+export interface AutonomyFacts {
+  version: number
+  policy: PolicyFacts
+  updatedAt: string | null
+  updatedBy: string | null
+  decisions: { autoDispatch: boolean; autoMerge: boolean; defaultAfterTimeout: boolean }
+  decisionsHash: string
+  pause: { paused: boolean; since: string | null; by: string | null; note: string | null }
+  autopilot: { on: boolean; reason: string }
+  enforcement: Record<string, "enforced" | "recorded">
+  unlocks: { level: string; state: string; blockedByDecision: boolean }[] | null
+}
+
+/** One row of the policy audit (`list_policy_audit`). */
+export interface AuditFacts {
+  seq: number
+  at: string
+  kind: string
+  actorType: string
+  actorId: string
+  subject: string | null
+  reason: string | null
+  message: string | null
+  detail: Record<string, unknown> | null
+}
+
+/** One saved version of the policy (`list_policy_changes`). */
+export interface PolicyChangeFacts {
+  version: number
+  at: string
+  by: string
+  note: string | null
+  changes: { path: string; before: unknown; after: unknown }[]
+}
+
+/** The screen's name for each signal class (the group "Level for <name>" on the Runner screen). */
+export const CLASS_NAMES: Record<string, string> = {
+  github_issue: "GitHub issue",
+  ci_failure: "CI failure on main",
+  manual: "Manual item",
+  sentry: "Sentry error",
+  posthog: "PostHog signal",
+  readiness_setup: "Readiness setup",
+}
+
+/** A JSON value with every object's keys sorted, so two reads of one policy compare equal. */
+export function canonicalJson(value: unknown): string {
+  const sort = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(sort)
+      : v !== null && typeof v === "object"
+        ? Object.fromEntries(
+            Object.entries(v)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([key, child]) => [key, sort(child)]),
+          )
+        : v
+  return JSON.stringify(sort(value))
+}
+
+/** `get_autonomy_policy` as a caller that may read sees it: 200 or an error naming why. */
+export async function autonomyOf(reader: {
+  get: (path: string) => Promise<Reply>
+}): Promise<AutonomyFacts> {
+  const reply = await reader.get("/v1/autonomy/policy")
+  if (reply.status !== 200) {
+    throw new Error(`reading the autonomy policy: hq answered ${replyText(reply)}`)
+  }
+  return reply.json as unknown as AutonomyFacts
+}
+
+/** The newest rows of the policy audit of one kind (at most 100), newest first. */
+export async function auditOf(
+  reader: { get: (path: string) => Promise<Reply> },
+  kind: string,
+): Promise<AuditFacts[]> {
+  const reply = await reader.get(`/v1/autonomy/audit?kind=${kind}&limit=100`)
+  if (reply.status !== 200) {
+    throw new Error(`reading the ${kind} audit: hq answered ${replyText(reply)}`)
+  }
+  return (reply.json as unknown as { events: AuditFacts[] }).events
+}
+
+/** The newest saved versions of the policy, newest first. */
+export async function policyChangesOf(reader: {
+  get: (path: string) => Promise<Reply>
+}): Promise<PolicyChangeFacts[]> {
+  const reply = await reader.get("/v1/autonomy/policy/changes?limit=20")
+  if (reply.status !== 200) {
+    throw new Error(`reading the policy change log: hq answered ${replyText(reply)}`)
+  }
+  return (reply.json as unknown as { changes: PolicyChangeFacts[] }).changes
+}
+
+/** What an autonomy journey keeps so its ending can put hq back. */
+export interface AutonomyRun {
+  /** hq's policy, pause included, before the journey did anything. */
+  found: AutonomyFacts
+  /** When the journey began (this machine's clock). */
+  startedAt: Date
+  /**
+   * The pause this journey made, once it made one: the note it carries (the run's tag is in it)
+   * and the time hq gave it. Only a pause with this note that began no earlier than `notBefore` is
+   * ever lifted by the journey's ending.
+   */
+  pause: { note: string; notBefore: Date } | null
+  /** The run's tag (`runTag()`), put in every note the ending writes so a row traces to its run. */
+  tag: string
+  /**
+   * The policy save this journey makes, once it makes one: the note it carries and, once the
+   * journey has read it, the version hq gave it. The ending restores the policy found only when
+   * the stored version is still this one (a founder's later save is never written over); a journey
+   * that saves no policy leaves this null and restores nothing.
+   */
+  policy: { note: string; version: number | null } | null
+}
+
+/**
+ * How far this machine's clock may run ahead of hq's before the pause journey has read the time hq
+ * gave its pause: the margin taken off the run's start. The pause's note carries the run's tag, so
+ * a margin cannot make a founder's pause look like the run's.
+ */
+export const CLOCK_SKEW_MS = 120_000
+
+/**
+ * Starts an autonomy journey: reads what hq holds. A pause that is already on is a founder's kill
+ * switch and not the journey's to lift: it refuses to start (the ending would otherwise report it
+ * as a pause it did not make), saying how to go on.
+ */
+export async function beginAutonomy(
+  founder: Pick<FounderClient, "get">,
+  tag: string,
+): Promise<AutonomyRun> {
+  const found = await autonomyOf(founder)
+  if (found.pause.paused) {
+    throw new Error(
+      `agents are paused (note ${JSON.stringify(found.pause.note)}, since ${found.pause.since}) ` +
+        "and the pause is not this run's: resume them from Runner and policy and run this again",
+    )
+  }
+  return { found, startedAt: new Date(), pause: null, tag, policy: null }
+}
+
+/**
+ * Ends an autonomy journey: puts hq back as it was found, then stops the work items it made
+ * (`endWork`), and raises what went wrong with the journey's own error first. Two things are put
+ * back, each tried on its own:
+ *  - a pause. A pause is a founder's kill switch: only one whose note is the run's own and that
+ *    began no earlier than the run's pause (`pauseVerdict`) is resumed. Any other pause is left in
+ *    place and reported as a problem.
+ *  - the policy, and only the run's own change to it. A journey that saved a policy (`run.policy`)
+ *    has it restored by saving the one found with `baseVersion` = the version the run's own save
+ *    got, so hq's stale-version CONFLICT answers if anyone saved since. It writes only when the run's
+ *    save was the very next version after the one found (a co-founder's save in between would make it
+ *    later: restoring the version found would undo theirs) and is still the stored one. In every other
+ *    case (a co-founder saved before or after, or the run saved nothing and the policy moved) nothing is
+ *    written: it is left in place and reported as a problem, never saved over.
+ * Call it after the journey's own try/catch, never from a `finally`.
+ */
+export async function endAutonomy(
+  founder: Pick<FounderClient, "get" | "post">,
+  run: AutonomyRun,
+  itemIds: readonly string[],
+  journeyError: { error: unknown } | null,
+): Promise<void> {
+  const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  const problems: string[] = []
+  try {
+    const now = await autonomyOf(founder)
+    const verdict = pauseVerdict(now.pause, {
+      notes: run.pause ? [run.pause.note] : [],
+      notBefore: run.pause?.notBefore ?? run.startedAt,
+    })
+    if (verdict.action === "resume") {
+      const resumed = await founder.post("/v1/autonomy/resume", {
+        note: `${run.pause?.note} (the run's own pause, lifted)`,
+      })
+      if (resumed.status !== 200) problems.push(`resuming agents: ${replyText(resumed)}`)
+    } else if (verdict.action === "report") {
+      problems.push(verdict.message)
+    }
+  } catch (error) {
+    problems.push(`checking the pause: ${messageOf(error)}`)
+  }
+  try {
+    const now = await autonomyOf(founder)
+    const own = run.policy
+    let saved = own?.version ?? null
+    if (own && saved === null) {
+      // The save may have landed without the journey reading its version: the run's note names it.
+      const log = await policyChangesOf(founder)
+      saved = log.find((change) => change.note === own.note)?.version ?? null
+    }
+    if (saved === null) {
+      if (canonicalJson(now.policy) !== canonicalJson(run.found.policy)) {
+        problems.push(
+          `the policy is at version ${now.version} and differs from the one found, and this run ` +
+            "saved none: it is someone else's change and is left in place",
+        )
+      }
+    } else if (saved !== Math.max(run.found.version + 1, 1)) {
+      // hq's next version is the stored one plus one (never below 1). A run whose save came later
+      // was built on a version someone else saved after the one found: restoring the found policy
+      // would undo that save too, so the whole state is left in place.
+      problems.push(
+        `the version this run saved (${saved}) is not the next one after the version found ` +
+          `(${run.found.version}): someone saved in between, so the policy is left in place`,
+      )
+    } else if (now.version !== saved) {
+      problems.push(
+        `the policy is at version ${now.version}, not the version ${saved} this run saved: someone ` +
+          "saved after the run, so the run's own change is left in place with theirs",
+      )
+    } else if (canonicalJson(now.policy) !== canonicalJson(run.found.policy)) {
+      const restored = await founder.post("/v1/autonomy/policy", {
+        baseVersion: saved,
+        policy: run.found.policy,
+        note: `acceptance ${run.tag}: the policy this run found`,
+      })
+      if (restored.status !== 200) problems.push(`restoring the policy: ${replyText(restored)}`)
+    }
+  } catch (error) {
+    problems.push(`restoring the policy: ${messageOf(error)}`)
+  }
+
+  const left =
+    problems.length === 0
+      ? null
+      : new Error(`the journey left autonomy state behind: ${problems.join("; ")}`)
+  const first =
+    journeyError && left
+      ? {
+          error: new AggregateError(
+            [journeyError.error, left],
+            `${messageOf(journeyError.error)} (and ${left.message})`,
+            { cause: journeyError.error },
+          ),
+        }
+      : (journeyError ?? (left ? { error: left } : null))
+  await endWork(founder, itemIds, first)
+}
+
+/**
+ * The one repository the readiness journey keeps its results under, whatever the run: hq keeps
+ * results for at most five repos for good, so a repo per run would use them all up. It is lower
+ * case `owner/name`, as hq's readiness operations take it, and names no real repository.
+ */
+export const READINESS_REPO = "acceptance/readiness"
+
+/** hq keeps readiness results for at most this many repos (its own constant, `READINESS_REPO_CAP`). */
+export const READINESS_REPO_CAP = 5
+
+/**
+ * The checks the readiness journey attests, in order: the first of them that is not passing
+ * already. A founder's attestation lasts 30 days and no probe result takes it back, so an earlier
+ * run's attestation keeps its check passing and the next run takes the next one: FOUR runs in 30
+ * days on one database, and the fifth fails saying so. The two undo checks (`feature_flags`,
+ * `revert_rollback`) are NEVER in this list: a founder's attestation of them is the human gate of
+ * every auto-merge unlock, and a script must not give it, not even on a synthetic repository.
+ */
+export const READINESS_ATTEST_ORDER = [
+  "seeded_data",
+  "preview_deploys",
+  "source_maps",
+  "session_replay",
+] as const
+
+/** What a probe run of the agent records for a repo like the mock's (a probe never proves the rest). */
+export const READINESS_RESULTS = [
+  {
+    checkId: "one_command",
+    status: "pass",
+    detail: "pnpm dev and pnpm test are in package.json",
+    evidence: ["package.json scripts: dev, test"],
+  },
+  {
+    checkId: "release_tracking",
+    status: "pass",
+    detail: "Every deploy creates a Sentry release",
+    evidence: ["sentry releases: 12 in 30 days"],
+  },
+  {
+    checkId: "seeded_data",
+    status: "partial",
+    detail: "A reset script exists; nothing shows it gives every run the same data",
+    evidence: ["scripts/seed.ts"],
+  },
+  { checkId: "preview_deploys", status: "unknown", detail: "Not probed; attest it", evidence: [] },
+  {
+    checkId: "source_maps",
+    status: "unknown",
+    detail: "Not probed: no Sentry account is connected",
+    evidence: [],
+  },
+  {
+    checkId: "session_replay",
+    status: "unknown",
+    detail: "Not probed: no PostHog account is connected",
+    evidence: [],
+  },
+  {
+    checkId: "e2e_core_journeys",
+    status: "partial",
+    detail: "3 of 5 journeys have an end-to-end test",
+    evidence: ["e2e/signup.spec.ts", "e2e/login.spec.ts", "e2e/checkout.spec.ts"],
+    data: {
+      journeys: [
+        { id: "signup", covered: true },
+        { id: "login", covered: true },
+        { id: "checkout", covered: true },
+        { id: "invoice-export", covered: false },
+        { id: "billing-settings", covered: false },
+      ],
+    },
+  },
+  {
+    checkId: "e2e_on_production",
+    status: "missing",
+    detail: "No scheduled workflow runs the suite against production",
+    evidence: [],
+  },
+  {
+    checkId: "feature_flags",
+    status: "partial",
+    detail: "A flag provider is wired in; no probe can vouch for the defaults",
+    evidence: ["src/flags.ts"],
+  },
+  {
+    checkId: "revert_rollback",
+    status: "unknown",
+    detail: "Not probed: no deploy history is readable",
+    evidence: [],
+  },
+] as const
+
+/** One readiness check as hq reports it (the fields the journey reads). */
+export interface ReadinessCheckFacts {
+  id: string
+  name: string
+  /** The static line under the name: with the name it picks the check's row out of the page. */
+  detail: string
+  status: "pass" | "partial" | "missing" | "unknown"
+  source: "probe" | "attested" | "none"
+  attestable: boolean
+  probedAt: string | null
+  expiresAt: string | null
+  attestedBy: string | null
+}
+
+/** One repo's readiness as hq reports it. */
+export interface ReadinessRepoFacts {
+  repo: string
+  probedAt: string | null
+  passing: number
+  total: number
+  groups: { id: string; name: string; checks: ReadinessCheckFacts[] }[]
+  unlocks: { level: string; state: string; blockedByDecision: boolean }[]
+  setups: {
+    checkId: string
+    journeyId: string | null
+    title: string
+    open: { itemId: string; displayId: string } | null
+  }[]
+  probeRequestedAt: string | null
+}
+
+/** `get_readiness`: every repo hq knows, or one when `repo` is given. */
+export async function readinessOf(
+  reader: { get: (path: string) => Promise<Reply> },
+  repo?: string,
+): Promise<ReadinessRepoFacts[]> {
+  const query = repo === undefined ? "" : `?repo=${encodeURIComponent(repo)}`
+  const reply = await reader.get(`/v1/readiness${query}`)
+  if (reply.status !== 200) {
+    throw new Error(`reading readiness: hq answered ${replyText(reply)}`)
+  }
+  return (reply.json as unknown as { repos: ReadinessRepoFacts[] }).repos
+}
+
+/** A public text of hq (OpenAPI, llms.txt): the status and the body, read without a credential. */
+export async function publicText(path: string): Promise<{ status: number; text: string }> {
+  const res = await fetch(new URL(path, hqBase()))
+  return { status: res.status, text: await res.text() }
 }
