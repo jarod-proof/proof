@@ -14,17 +14,18 @@
 // only links are the pull request and signal urls, and each is checked (`pullRequestUrl`,
 // `checkSignalUrl`).
 //
-// A read runs in one repeatable-read transaction, so a board is one snapshot. Cost: `readItem` is
-// 11 to 13 sequential queries per in-flight item (`loadFacts` plus the pull request, the active
-// attempt and the first signal, which `loadFacts` also reads), so a board is O(in-flight items).
-// That is accepted for one small repo per org in this phase; the ceiling is the board's size, and
-// the follow-up is to hand those reads over from `loadFacts` and batch them per board.
+// A read runs in one repeatable-read transaction, so a board is one snapshot. Cost: a board reads
+// each table once for ALL its items (`loadBoardData`, one query per table, grouped by item in
+// memory) and builds every card from those rows (`assembleItem`), so its query count does not
+// grow with the number of items; a single item's read (`readItem`) is the same code with one item.
+// `loadFacts` (work-items.ts) is the same rules over per-item queries for the state machine's guards,
+// and both end in `factsFrom`; `pickCurrentPullRequest` mirrors `currentPullRequest`.
 //
 // The detail's lists are capped (`ATTEMPTS_SHOWN`, `QUESTIONS_SHOWN`, `EVENTS_SHOWN`,
 // `NOTE_EVENTS_SHOWN`): the newest rows are returned, and `truncated` says when older ones exist.
 import type { Database } from "@proof/db"
 import { AppError } from "@proof/errors"
-import { and, asc, desc, eq, gte, inArray, isNotNull, lt, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, or, sql } from "drizzle-orm"
 
 import {
   agentQuestions,
@@ -48,6 +49,7 @@ import {
   ATTEMPT_RESULTS,
   type AttemptResult,
   type AttemptStatus,
+  type AttentionFacts,
   BOARD_COLUMNS,
   type BoardColumnKey,
   type CardState,
@@ -56,6 +58,7 @@ import {
   deriveCardState,
   displayId,
   findTransition,
+  type GuardFacts,
   isInFlight,
   type SignalSource,
   TRANSITION_REASONS,
@@ -71,9 +74,10 @@ import { CONNECTED_VERIFIER_KINDS } from "./contract"
 import { parseUnits, unitsToUsd } from "./money"
 import { BUCKET_MINUTES, MAX_BUCKETS, occurrenceBuckets } from "./verification"
 import {
-  currentPullRequest,
-  loadFacts,
+  factsFrom,
   newestFinishedFix,
+  pickCurrentPullRequest,
+  type PullRequestRow,
   resolveItem,
   toWorkItemRow,
   type Tx,
@@ -520,35 +524,201 @@ async function currentWindow(
 
 interface ItemRead {
   item: WorkItemRow
-  facts: Awaited<ReturnType<typeof loadFacts>>
+  facts: GuardFacts & AttentionFacts
   attention: Attention | null
-  pr: Awaited<ReturnType<typeof currentPullRequest>>
+  pr: PullRequestRow | undefined
   summary: WorkItemSummaryData
   needs: NeedsYouData | null
 }
 
-/** Everything the board and the detail share about one item, from one set of facts. */
-async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead> {
-  const facts = await loadFacts(tx, item, now)
-  const attention = deriveAttention(facts)
-  const pr = await currentPullRequest(tx, item)
-  const [active] = await tx
+type MergeApprovalRow = typeof mergeApprovals.$inferSelect
+type LoadedAttempt = {
+  id: string
+  itemId: string
+  number: number
+  cycle: number
+  kind: AttemptKind
+  status: AttemptStatus
+  result: AttemptResult | null
+  leaseExpiresAt: Date | null
+  finishedAt: Date | null
+  branch: string | null
+}
+
+/** Every row `readItem` reads for one item, whatever its cycle; the cycle is picked in memory. */
+interface ItemData {
+  contracts: ContractRow[]
+  attempts: LoadedAttempt[]
+  /** Newest first, as `currentPullRequest` orders them. */
+  pullRequests: PullRequestRow[]
+  windows: WindowRow[]
+  /** Of the item's pull requests. */
+  approvals: MergeApprovalRow[]
+  /** Open ones, oldest first. */
+  openQuestions: QuestionRow[]
+  firstSignalSummary: string | undefined
+}
+
+/** What a board reads for a set of items: one query per table, whatever the number of items. */
+interface BoardData {
+  items: Map<string, ItemData>
+  attemptsById: Map<string, LoadedAttempt>
+}
+
+/**
+ * One query per table for all of `items` (7 in all), then everything is grouped by item in memory.
+ * This replaces `loadFacts`, `currentPullRequest` and the per-item reads of `readItem`, which cost
+ * about 14 sequential queries an item: a board on a remote database spent seconds in round trips.
+ */
+async function loadBoardData(tx: Tx, items: readonly WorkItemRow[]): Promise<BoardData> {
+  const data: BoardData = { items: new Map(), attemptsById: new Map() }
+  if (items.length === 0) return data
+  const ids = items.map((i) => i.id)
+  const empty = (): ItemData => ({
+    contracts: [],
+    attempts: [],
+    pullRequests: [],
+    windows: [],
+    approvals: [],
+    openQuestions: [],
+    firstSignalSummary: undefined,
+  })
+  for (const id of ids) data.items.set(id, empty())
+  const of = (id: string) => data.items.get(id) ?? empty()
+
+  const contracts = await tx
+    .select()
+    .from(contractItems)
+    .where(inArray(contractItems.itemId, ids))
+    .orderBy(asc(contractItems.position))
+  for (const row of contracts) of(row.itemId).contracts.push(row)
+
+  const prs = await tx
+    .select()
+    .from(pullRequests)
+    .where(inArray(pullRequests.itemId, ids))
+    .orderBy(desc(pullRequests.openedAt), desc(pullRequests.number))
+  for (const row of prs) of(row.itemId).pullRequests.push(row)
+
+  // A pull request names the attempt it remembers by a plain id (no foreign key), whichever item
+  // that attempt belongs to: those attempts are read too, as the SQL rule does.
+  const remembered = [...new Set(prs.flatMap((p) => (p.attemptId === null ? [] : [p.attemptId])))]
+  const attemptRows = await tx
     .select({
+      id: attempts.id,
+      itemId: attempts.itemId,
       number: attempts.number,
+      cycle: attempts.cycle,
       kind: attempts.kind,
       status: attempts.status,
+      result: attempts.result,
       leaseExpiresAt: attempts.leaseExpiresAt,
+      finishedAt: attempts.finishedAt,
+      branch: attempts.branch,
     })
     .from(attempts)
-    .where(and(eq(attempts.itemId, item.id), inArray(attempts.status, ["requested", "running"])))
-    .limit(1)
-  const [first] = await tx
-    .select({ summary: signals.summary })
+    .where(
+      remembered.length === 0
+        ? inArray(attempts.itemId, ids)
+        : or(inArray(attempts.itemId, ids), inArray(attempts.id, remembered)),
+    )
+  const own = new Set(ids)
+  for (const row of attemptRows) {
+    data.attemptsById.set(row.id, row)
+    if (own.has(row.itemId)) of(row.itemId).attempts.push(row)
+  }
+
+  const windows = await tx
+    .select()
+    .from(verificationWindows)
+    .where(inArray(verificationWindows.itemId, ids))
+  for (const row of windows) of(row.itemId).windows.push(row)
+
+  const approvalOf = new Map<string, string>(prs.map((p) => [p.id, p.itemId]))
+  if (prs.length > 0) {
+    const approvals = await tx
+      .select()
+      .from(mergeApprovals)
+      .where(
+        inArray(
+          mergeApprovals.pullRequestId,
+          prs.map((p) => p.id),
+        ),
+      )
+    for (const row of approvals) {
+      const owner = approvalOf.get(row.pullRequestId)
+      if (owner !== undefined) of(owner).approvals.push(row)
+    }
+  }
+
+  const questions = await tx
+    .select()
+    .from(agentQuestions)
+    .where(and(inArray(agentQuestions.itemId, ids), eq(agentQuestions.status, "open")))
+    .orderBy(asc(agentQuestions.createdAt), asc(agentQuestions.id))
+  for (const row of questions) of(row.itemId).openQuestions.push(row)
+
+  const firsts = await tx
+    .selectDistinctOn([signals.itemId], { itemId: signals.itemId, summary: signals.summary })
     .from(signals)
-    .where(eq(signals.itemId, item.id))
-    .orderBy(asc(signals.occurredAt), asc(signals.receivedAt), asc(signals.id))
-    .limit(1)
-  const window = item.state === "verify" ? await currentWindow(tx, item) : undefined
+    .where(inArray(signals.itemId, ids))
+    .orderBy(asc(signals.itemId), asc(signals.occurredAt), asc(signals.receivedAt), asc(signals.id))
+  for (const row of firsts) {
+    if (row.itemId !== null) of(row.itemId).firstSignalSummary = row.summary
+  }
+  return data
+}
+
+/** The item's pull request for its current cycle, from the loaded rows (`currentPullRequest`). */
+function currentPullRequestOf(item: WorkItemRow, data: BoardData): PullRequestRow | undefined {
+  const rows = data.items.get(item.id)
+  if (!rows) return undefined
+  return pickCurrentPullRequest(item, rows.pullRequests, rows.attempts, data.attemptsById)
+}
+
+/** Everything the board and the detail share about one item, from one set of facts. */
+async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead> {
+  const [read] = await readItems(tx, [item], now)
+  if (!read) throw new AppError("INTERNAL", "The item has no read")
+  return read
+}
+
+/** `readItem` for several items from one set of table reads, in the order given. */
+async function readItems(tx: Tx, items: readonly WorkItemRow[], now: Date): Promise<ItemRead[]> {
+  const data = await loadBoardData(tx, items)
+  return items.map((item) => assembleItem(item, data, now))
+}
+
+/** One item's card from the rows already loaded: no query. */
+function assembleItem(item: WorkItemRow, board: BoardData, now: Date): ItemRead {
+  const rows = board.items.get(item.id)
+  if (!rows) throw new AppError("INTERNAL", "The item was not loaded")
+  const pr = currentPullRequestOf(item, board)
+  const cycleAttempts = rows.attempts.filter((a) => a.cycle === item.cycle)
+  const active = rows.attempts.find((a) => a.status === "requested" || a.status === "running")
+  const cycleWindow = rows.windows.find((w) => w.cycle === item.cycle)
+  const cycleContracts = rows.contracts.filter((c) => c.cycle === item.cycle)
+  const pendingApprovals = (prId: string) =>
+    rows.approvals
+      .filter((a) => a.pullRequestId === prId && a.status === "pending")
+      .sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime() || (a.id < b.id ? -1 : 1))
+  const facts = factsFrom(
+    item,
+    {
+      contractItems: cycleContracts.length,
+      cycleAttempts,
+      active,
+      pr,
+      window: cycleWindow,
+      // Only while the decision can be taken: see `loadFacts`.
+      pendingMergeApproval:
+        item.state === "review" && pr?.state === "open" && pendingApprovals(pr.id).length > 0,
+      openQuestion: rows.openQuestions.length > 0,
+    },
+    now,
+  )
+  const attention = deriveAttention(facts)
+  const window = item.state === "verify" ? cycleWindow : undefined
 
   let card = deriveCardState({
     ...facts,
@@ -562,7 +732,7 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
     card = { label: "queued", tone: "dim", detail: "attempt requested · waits to be claimed" }
   }
   if (attention === null) {
-    card = await refineCard(tx, item, facts, pr, window, card, now)
+    card = refineCard(item, facts, pr, window, card, now, cycleContracts, rows.approvals)
   }
 
   let needs: NeedsYouData | null = null
@@ -570,12 +740,7 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
   if (attention !== null) {
     const base = { kind: attention, itemId: item.id, displayId: item.displayId, title: item.title }
     if (attention === "merge_approval" && pr) {
-      const [pending] = await tx
-        .select()
-        .from(mergeApprovals)
-        .where(and(eq(mergeApprovals.pullRequestId, pr.id), eq(mergeApprovals.status, "pending")))
-        .orderBy(asc(mergeApprovals.requestedAt), asc(mergeApprovals.id))
-        .limit(1)
+      const [pending] = pendingApprovals(pr.id)
       since = pending?.requestedAt ?? item.stateChangedAt
       needs = {
         ...base,
@@ -589,11 +754,7 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
         },
       }
     } else if (attention === "agent_question") {
-      const open = await tx
-        .select()
-        .from(agentQuestions)
-        .where(and(eq(agentQuestions.itemId, item.id), eq(agentQuestions.status, "open")))
-        .orderBy(asc(agentQuestions.createdAt), asc(agentQuestions.id))
+      const open = rows.openQuestions
       const oldest = open[0]
       since = oldest?.createdAt ?? item.stateChangedAt
       needs = {
@@ -612,17 +773,7 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
           : {}),
       }
     } else if (attention === "attempt_budget") {
-      const rows = await tx
-        .select({
-          number: attempts.number,
-          kind: attempts.kind,
-          status: attempts.status,
-          result: attempts.result,
-          finishedAt: attempts.finishedAt,
-        })
-        .from(attempts)
-        .where(and(eq(attempts.itemId, item.id), eq(attempts.cycle, item.cycle)))
-      const newest = newestFinishedFix(rows)
+      const newest = newestFinishedFix(cycleAttempts)
       since = newest?.finishedAt ?? item.stateChangedAt
       needs = {
         ...base,
@@ -664,7 +815,7 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
           isDraft: pr.isDraft,
         }
       : null,
-    summary: first?.summary ?? "",
+    summary: rows.firstSignalSummary ?? "",
     createdAt: item.createdAt,
     stateChangedAt: item.stateChangedAt,
   }
@@ -672,17 +823,17 @@ async function readItem(tx: Tx, item: WorkItemRow, now: Date): Promise<ItemRead>
 }
 
 /** Cases where the machine's card text claims more than hq knows; each says less and says why. */
-async function refineCard(
-  tx: Tx,
+function refineCard(
   item: WorkItemRow,
   facts: ItemRead["facts"],
   pr: ItemRead["pr"],
   window: WindowRow | undefined,
   card: CardState,
   now: Date,
-): Promise<CardState> {
+  rows: readonly ContractRow[],
+  approvals: readonly MergeApprovalRow[],
+): CardState {
   if (item.state === "verify" && window && window.status === "running" && now >= window.endsAt) {
-    const rows = await contractRows(tx, item)
     const waiting = rows.flatMap((r) => {
       const state = waitingState(r.verifierKind, r.status)
       return state ? [`${verifierLabel(r.verifierKind)} ${words(state)}`] : []
@@ -696,7 +847,6 @@ async function refineCard(
     return card
   }
   if (item.state === "done") {
-    const rows = await contractRows(tx, item)
     if (rows.some((r) => r.verifierKind === "signal_recurrence" && r.status === "passing"))
       return card
     const kinds = rows
@@ -719,17 +869,12 @@ async function refineCard(
       return { ...card, detail: "reviewer approved · waits for a pull request" }
     }
     if (pr.state === "open") {
-      const [held] = await tx
-        .select({ id: mergeApprovals.id })
-        .from(mergeApprovals)
-        .where(
-          and(
-            eq(mergeApprovals.pullRequestId, pr.id),
-            eq(mergeApprovals.headSha, pr.headSha),
-            inArray(mergeApprovals.status, ["pending", "approved"]),
-          ),
-        )
-        .limit(1)
+      const held = approvals.some(
+        (a) =>
+          a.pullRequestId === pr.id &&
+          a.headSha === pr.headSha &&
+          (a.status === "pending" || a.status === "approved"),
+      )
       if (!held) {
         return { ...card, detail: "reviewer approved · no merge approval is waiting for this head" }
       }
@@ -773,13 +918,27 @@ export async function workBoard(
           or ${workItems.stateChangedAt} >= ${dayStart.toISOString()}::timestamptz`,
       )
       .orderBy(asc(workItems.number))
-    const reads: ItemRead[] = []
+    const shown: WorkItemRow[] = []
     for (const row of rows) {
       const item = toWorkItemRow(row)
       if (isInFlight(item.state) || columnFor(item.state, item.stateChangedAt, now) !== null) {
-        reads.push(await readItem(tx, item, now))
+        shown.push(item)
       }
     }
+    // Pull requests merged today, with their items (which may not be on the board).
+    const mergedToday = await tx
+      .select({ pr: pullRequests, item: workItems })
+      .from(pullRequests)
+      .innerJoin(workItems, eq(workItems.id, pullRequests.itemId))
+      .where(and(gte(pullRequests.mergedAt, dayStart), lt(pullRequests.mergedAt, dayEnd)))
+    // One set of table reads for the items shown and the items of those pull requests.
+    const loadedFor = new Map<string, WorkItemRow>()
+    for (const item of shown) loadedFor.set(item.id, item)
+    for (const m of mergedToday) {
+      if (!loadedFor.has(m.item.id)) loadedFor.set(m.item.id, toWorkItemRow(m.item))
+    }
+    const data = await loadBoardData(tx, [...loadedFor.values()])
+    const reads = shown.map((item) => assembleItem(item, data, now))
 
     const columns = BOARD_COLUMNS.map((c) => {
       const items = reads
@@ -834,13 +993,8 @@ export async function workBoard(
         ),
       )
     for (const m of mergeMoves) resolved.add(m.itemId)
-    const mergedToday = await tx
-      .select({ pr: pullRequests, item: workItems })
-      .from(pullRequests)
-      .innerJoin(workItems, eq(workItems.id, pullRequests.itemId))
-      .where(and(gte(pullRequests.mergedAt, dayStart), lt(pullRequests.mergedAt, dayEnd)))
     for (const m of mergedToday) {
-      if ((await currentPullRequest(tx, toWorkItemRow(m.item)))?.id === m.pr.id) {
+      if (currentPullRequestOf(toWorkItemRow(m.item), data)?.id === m.pr.id) {
         resolved.add(m.item.id)
       }
     }
@@ -1313,18 +1467,17 @@ export async function attemptViewOf(db: Database, row: AttemptRow): Promise<Atte
 
 /**
  * The summaries (card, attention, attempt counts, pull request) of these items, in their order,
- * from one snapshot: the same `readItem` the board uses, so a list and the board never disagree.
+ * from one snapshot: the same `readItems` the board uses, so a list and the board never disagree.
  */
 export async function workItemSummaries(
   db: Database,
   items: readonly WorkItemRow[],
   now: Date,
 ): Promise<WorkItemSummaryData[]> {
-  return db.transaction(async (tx) => {
-    const out: WorkItemSummaryData[] = []
-    for (const item of items) out.push((await readItem(tx, item, now)).summary)
-    return out
-  }, READ_ONLY)
+  return db.transaction(
+    async (tx) => (await readItems(tx, items, now)).map((r) => r.summary),
+    READ_ONLY,
+  )
 }
 
 export type { BoardColumnKey }

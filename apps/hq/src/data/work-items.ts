@@ -13,6 +13,7 @@ import {
   pullRequests,
   signals,
   verificationWindows,
+  type WindowStatus,
   type WorkAuthorType,
   workItems,
 } from "../db/schema"
@@ -218,6 +219,37 @@ export async function currentPullRequest(
   return pr
 }
 
+/** The columns of an attempt that `pickCurrentPullRequest` reads. */
+export interface PullRequestAttempt {
+  id: string
+  itemId: string
+  cycle: number
+  branch: string | null
+}
+
+/**
+ * `currentPullRequest`'s rule over rows already in memory, for a read that loads many items at
+ * once (the board): `candidates` are the item's pull requests newest first (opened time, then
+ * number, both descending); `attemptsById` holds every attempt a candidate remembers, and
+ * `itemAttempts` the item's own. Keep it in step with the SQL above: a test pins the two together.
+ */
+export function pickCurrentPullRequest(
+  item: { id: string; cycle: number },
+  candidates: readonly PullRequestRow[],
+  itemAttempts: readonly PullRequestAttempt[],
+  attemptsById: ReadonlyMap<string, PullRequestAttempt>,
+): PullRequestRow | undefined {
+  return candidates.find((pr) => {
+    if (pr.itemId !== item.id) return false
+    if (pr.attemptId !== null) return attemptsById.get(pr.attemptId)?.cycle === item.cycle
+    const sameBranch = (a: PullRequestAttempt) => a.branch !== null && a.branch === pr.branch
+    return (
+      itemAttempts.some((a) => a.cycle === item.cycle && sameBranch(a)) ||
+      !itemAttempts.some((a) => a.cycle !== item.cycle && sameBranch(a))
+    )
+  })
+}
+
 /** The columns of an attempt that decide whether it is a fix that counts. */
 export interface FixFacts {
   number: number
@@ -296,6 +328,42 @@ export async function loadFacts(
     .where(and(eq(agentQuestions.itemId, item.id), eq(agentQuestions.status, "open")))
     .limit(1)
 
+  return factsFrom(
+    item,
+    {
+      contractItems: contract?.n ?? 0,
+      cycleAttempts,
+      active,
+      pr,
+      window,
+      pendingMergeApproval: pending !== undefined,
+      openQuestion: open !== undefined,
+    },
+    now,
+  )
+}
+
+/** What `loadFacts` reads from the tables for one item; `factsFrom` turns it into facts. */
+export interface FactsInput {
+  contractItems: number
+  /** The item's attempts of its CURRENT cycle. */
+  cycleAttempts: readonly FixFacts[]
+  /** The item's one requested or running attempt, whatever its cycle. */
+  active: { status: AttemptStatus; leaseExpiresAt: Date | null } | undefined
+  pr: Pick<PullRequestRow, "state" | "mergedAt"> | undefined
+  /** The window of the current cycle. */
+  window: { endsAt: Date; status: WindowStatus } | undefined
+  pendingMergeApproval: boolean
+  openQuestion: boolean
+}
+
+/** The one place the rows become facts: `loadFacts` and the board's batched read both end here. */
+export function factsFrom(
+  item: WorkItemRow,
+  input: FactsInput,
+  now: Date,
+): GuardFacts & AttentionFacts {
+  const { cycleAttempts, active, pr, window } = input
   const used = cycleAttempts.filter(countsAsUsedFix)
   const newestFinished = newestFinishedFix(cycleAttempts)
   const stale =
@@ -304,7 +372,7 @@ export async function loadFacts(
 
   return {
     state: item.state,
-    contractItems: contract?.n ?? 0,
+    contractItems: input.contractItems,
     pullRequest: pr?.state ?? "none",
     attemptsRemaining: item.attemptLimit === null || used.length < item.attemptLimit,
     graceElapsed:
@@ -315,8 +383,8 @@ export async function loadFacts(
       window !== undefined &&
       (window.status === "running" || window.status === "passed") &&
       now >= window.endsAt,
-    pendingMergeApproval: pending !== undefined,
-    openQuestion: open !== undefined,
+    pendingMergeApproval: input.pendingMergeApproval,
+    openQuestion: input.openQuestion,
     attemptsUsed: used.length,
     attemptLimit: item.attemptLimit,
     activeAttempt: !active ? "none" : stale ? "stale" : "fresh",
