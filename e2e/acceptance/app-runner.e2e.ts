@@ -4,6 +4,7 @@ import { expect } from "e2e"
 import {
   acceptanceSkip,
   assertAppIsHq,
+  autonomyOf,
   claimRun,
   expectPageToAgreeWithHq,
   founderClient,
@@ -80,15 +81,17 @@ function runnerDifferences(headroom: string, rules: string, hq: RunnerFacts): st
   return lacks
 }
 
-// Phase 3 acceptance on a deployed org: the Runner and policy screen of the hq app, read-only. It
-// shows the Eve spend cap as hq counts it, the approval rules hq enforces today, and every
-// autonomy control disabled (Phase 3 builds no way to change what an agent may do), with no
-// "Pause all agents". Reads only: it spends and grants nothing, so it can run at any point of the
-// suite. Phase 4 adds a `work` key to get_factory_status (null until its step has run): only
-// Phase 3's fields are read here. On a live org Eve can spend between the page's fetch and the
-// journey's, so the screen is compared with hq read before and after it, and a difference reloads
-// the page and tries again (up to 90 seconds).
-test("Runner and policy shows the Eve cap remaining from get_spend_allowance, the approval rules from get_policy, every autonomy button disabled, and no Pause all agents", {
+// Phase 3 acceptance on a deployed org, brought up to Phase 5: the Runner and policy screen of the
+// hq app, read-only. It shows the Eve spend cap as hq counts it, the approval rules hq enforces
+// today, and the autonomy controls as Phase 5 makes them: the kill switch in the header (Phase 3
+// had none), the levels a founder may set enabled, Auto-merge disabled with its reason, and no
+// control at all for the limits written in code. It presses nothing: it spends and grants nothing
+// and changes nothing, so it can run at any point of the suite (autonomy-policy and
+// autonomy-pause press the controls). Phase 4 adds a `work` key to get_factory_status (null until
+// its step has run): only Phase 3's fields are read here. On a live org Eve can spend between the
+// page's fetch and the journey's, so the screen is compared with hq read before and after it, and a
+// difference reloads the page and tries again (up to 90 seconds).
+test("Runner and policy shows the Eve cap remaining from get_spend_allowance, the approval rules from get_policy, the pause control, the levels a founder may set with Auto-merge disabled and its reason, and no control for the limits set in code", {
   // The founder's session cookie is put in the browser: no trace, no video, so it is not recorded.
   // Room for the sign-in fallback of openAppAsFounder waiting out a rate limit.
   timeout: 240_000,
@@ -137,12 +140,66 @@ test("Runner and policy shows the Eve cap remaining from get_spend_allowance, th
       : `the screen lacks ${lacks.join(", ")}: "${seen.headroom}" / "${seen.rules}" for ${JSON.stringify(hq)}`
   })
 
-  // Nothing can be changed: every autonomy button is disabled (six signal classes, three levels
-  // each: 18 in all), none is enabled, and there is no way to pause the agents.
-  for (const level of ["Observe", "Open PR", "Auto-merge"]) {
-    await expect(screen.getByRole("button", level, { disabled: true })).toHaveCount(6)
-    await expect(screen.getByRole("button", level, { disabled: false })).toHaveCount(0)
+  // Phase 5 turned the controls on, and only what the founders have decided. The kill switch is in
+  // the header (this journey never presses it: autonomy-pause does): `Pause all agents` while
+  // agents run, `Resume agents` while a founder's pause holds, enabled either way for a founder.
+  const autonomy = await autonomyOf(founder)
+  const pauseButton = autonomy.pause.paused ? "Resume agents" : "Pause all agents"
+  await expect(screen.getByRole("button", pauseButton, { disabled: false })).toBeVisible()
+
+  // The levels a founder may set are enabled (six signal classes, one button each). Auto-merge is
+  // not decided, so every Auto-merge button is disabled and each row says why: five rows need the
+  // founders' decision, and Readiness setup is capped at Open PR in code whatever is decided.
+  expect(autonomy.decisions.autoMerge, "a flipped decision needs this journey revisited").toBe(
+    false,
+  )
+  for (const level of ["Observe", "Open PR"]) {
+    await expect(screen.getByRole("button", level, { disabled: false })).toHaveCount(6)
+    await expect(screen.getByRole("button", level, { disabled: true })).toHaveCount(0)
   }
-  await expect(screen.getByRole("button", /pause all agents/i)).toHaveCount(0)
-  await expect(screen.getByText("Pause all agents", { exact: false })).toHaveCount(0)
+  await expect(screen.getByRole("button", "Auto-merge", { disabled: true })).toHaveCount(6)
+  await expect(screen.getByRole("button", "Auto-merge", { disabled: false })).toHaveCount(0)
+  await expect(screen.getByText("Needs the founders' auto-merge decision")).toHaveCount(5)
+  await expect(screen.getByText("Capped at Open PR in code, whatever is decided")).toHaveCount(1)
+
+  // The limits written in code have no control: nothing in the section can be pressed, typed in or
+  // switched, and each says it is off for want of a founder decision record (hq says so: none of
+  // the three is decided).
+  expect(autonomy.decisions).toMatchObject({
+    autoDispatch: false,
+    autoMerge: false,
+    defaultAfterTimeout: false,
+  })
+  const limits = screen.getByRole("region", "Limits set in code")
+  await expect(limits).toBeVisible()
+  for (const label of [
+    "Agents start work on their own",
+    "Auto-merge",
+    "Default answer after a timeout",
+    "Merge executor",
+  ]) {
+    await expect(limits).toContainText(label)
+  }
+  await expect(limits).toContainText("Off: set in code, needs a founder decision record")
+  for (const role of [
+    "button",
+    "checkbox",
+    "switch",
+    "radio",
+    "textbox",
+    "spinbutton",
+    "combobox",
+  ] as const) {
+    await expect(limits.getByRole(role)).toHaveCount(0)
+  }
+
+  // Each budget says whether hq enforces it, in hq's own words.
+  const budgets = screen.getByRole("region", "Budgets per attempt")
+  const enforced = ["attemptsPerItem", "attemptsPerDay", "turnLimit", "timeoutMinutes"].filter(
+    (key) => autonomy.enforcement[key] === "enforced",
+  ).length
+  await expect(budgets.getByText("Enforced", { exact: true })).toHaveCount(enforced)
+  await expect(budgets.getByText("Recorded, not enforced", { exact: true })).toHaveCount(
+    4 - enforced,
+  )
 })
