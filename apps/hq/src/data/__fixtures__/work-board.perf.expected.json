@@ -1,0 +1,2194 @@
+{
+  "board": {
+    "now": "2026-11-17T12:00:00.000Z",
+    "repos": ["Acme/Docs", "acme/web"],
+    "dispatch": "label",
+    "columns": [
+      {
+        "key": "triage",
+        "label": "Triage",
+        "count": 3,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "number": 2,
+            "displayId": "FAC-2",
+            "title": "a bare signal",
+            "repo": "Acme/Docs",
+            "source": "github_issue",
+            "state": "signal",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for triage"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "number": 1,
+            "displayId": "FAC-1",
+            "title": "triage with a signal",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "triage",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for a founder to start"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "GitHub issue #1 opened by octo",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000048",
+            "number": 14,
+            "displayId": "FAC-14",
+            "title": "merged elsewhere",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "triage",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for a founder to start"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 31,
+              "url": "https://github.com/acme/web/pull/31",
+              "state": "merged",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "fixing",
+        "label": "Fixing",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000013",
+            "number": 6,
+            "displayId": "FAC-6",
+            "title": "attempt exhausted",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "attempt 2 of 2"
+            },
+            "attention": "attempt_budget",
+            "waitingSince": "2026-11-17T09:00:00.000Z",
+            "attempts": {
+              "used": 2,
+              "limit": 2,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T09:00:00.000Z",
+            "stateChangedAt": "2026-11-17T09:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000016",
+            "number": 7,
+            "displayId": "FAC-7",
+            "title": "asking a question",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "asking you",
+              "tone": "amber",
+              "detail": "waits for your answer"
+            },
+            "attention": "agent_question",
+            "waitingSince": "2026-11-17T10:00:00.000Z",
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T08:00:00.000Z",
+            "stateChangedAt": "2026-11-17T08:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000011",
+            "number": 5,
+            "displayId": "FAC-5",
+            "title": "attempt stale",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "attempt stopped reporting"
+            },
+            "attention": "stuck_attempt",
+            "waitingSince": "2026-11-17T11:50:00.000Z",
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:00:00.000Z",
+            "stateChangedAt": "2026-11-17T10:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000009",
+            "number": 4,
+            "displayId": "FAC-4",
+            "title": "attempt running",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "running",
+              "tone": "blue",
+              "detail": "fixer · attempt 1 of 3"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": 3,
+              "running": true
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000005",
+            "number": 3,
+            "displayId": "FAC-3",
+            "title": "plan with a contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "plan",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "attempt requested · waits to be claimed"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": 3,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "in_review",
+        "label": "In review",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000020",
+            "number": 8,
+            "displayId": "FAC-8",
+            "title": "merge approval waits",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "merge approval"
+            },
+            "attention": "merge_approval",
+            "waitingSince": "2026-11-17T11:15:00.000Z",
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 7,
+              "url": "https://github.com/acme/web/pull/7",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "first signal wins",
+            "createdAt": "2026-11-17T07:00:00.000Z",
+            "stateChangedAt": "2026-11-17T07:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000034",
+            "number": 11,
+            "displayId": "FAC-11",
+            "title": "approval for an old head",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 9,
+              "url": "https://github.com/acme/web/pull/9",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000032",
+            "number": 10,
+            "displayId": "FAC-10",
+            "title": "approved fix, no pull request",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · waits for a pull request"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000029",
+            "number": 9,
+            "displayId": "FAC-9",
+            "title": "approved fix, no approval",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 8,
+              "url": "https://github.com/acme/web/pull/8",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000038",
+            "number": 12,
+            "displayId": "FAC-12",
+            "title": "second cycle",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 2,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 22,
+              "url": "https://github.com/acme/web/pull/22",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "verifying",
+        "label": "Verifying",
+        "count": 4,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000060",
+            "number": 18,
+            "displayId": "FAC-18",
+            "title": "window running",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "watching",
+              "tone": "teal",
+              "detail": "verifier · 23h00m left"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000044",
+            "number": 13,
+            "displayId": "FAC-13",
+            "title": "deploying",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "deploy",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "merged · deploy not observed"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 30,
+              "url": "https://github.com/acme/web/pull/30",
+              "state": "merged",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T10:00:00.000Z",
+            "stateChangedAt": "2026-11-17T10:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000054",
+            "number": 16,
+            "displayId": "FAC-16",
+            "title": "window ended",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "amber",
+              "detail": "window ended · signal recurrence pending"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-16T10:01:00.000Z",
+            "stateChangedAt": "2026-11-17T09:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000058",
+            "number": 17,
+            "displayId": "FAC-17",
+            "title": "window ended, no contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "amber",
+              "detail": "window ended · no contract to verify"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T08:00:00.000Z",
+            "stateChangedAt": "2026-11-17T08:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "done_today",
+        "label": "Done today",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000076",
+            "number": 23,
+            "displayId": "FAC-23",
+            "title": "reopened today",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "reopened",
+            "cycle": 1,
+            "card": {
+              "label": "reopened",
+              "tone": "coral",
+              "detail": "back in triage"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T11:10:00.000Z",
+            "stateChangedAt": "2026-11-17T11:10:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000073",
+            "number": 22,
+            "displayId": "FAC-22",
+            "title": "stopped today",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "stopped",
+            "cycle": 1,
+            "card": {
+              "label": "stopped",
+              "tone": "dim",
+              "detail": "stopped by a founder"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": true
+            },
+            "pullRequest": {
+              "number": 40,
+              "url": "https://github.com/acme/web/pull/40",
+              "state": "closed",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000070",
+            "number": 21,
+            "displayId": "FAC-21",
+            "title": "done, no contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "window passed · no contract recorded"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "signal of a done item",
+            "createdAt": "2026-11-17T10:50:00.000Z",
+            "stateChangedAt": "2026-11-17T10:50:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000068",
+            "number": 20,
+            "displayId": "FAC-20",
+            "title": "done with recurrence",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "no recurrence in 6 h"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:40:00.000Z",
+            "stateChangedAt": "2026-11-17T10:40:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000063",
+            "number": 19,
+            "displayId": "FAC-19",
+            "title": "done and verified",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "window passed · ci"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:30:00.000Z",
+            "stateChangedAt": "2026-11-17T10:30:00.000Z"
+          }
+        ]
+      }
+    ],
+    "stats": {
+      "inFlight": 17,
+      "runningAttempts": 1,
+      "needsYou": 4,
+      "oldestWaitingMinutes": 180,
+      "resolvedToday": 3,
+      "verifiedToday": 1,
+      "watching": 3,
+      "reopened": 1,
+      "latestReopened": {
+        "displayId": "FAC-23",
+        "reason": "It was reopened."
+      }
+    },
+    "needsYou": [
+      {
+        "kind": "attempt_budget",
+        "itemId": "00000000-0000-4000-8000-000000000013",
+        "displayId": "FAC-6",
+        "title": "attempt exhausted",
+        "reason": "Used 2 of 2 fix attempts this cycle; the newest was rejected.",
+        "since": "2026-11-17T09:00:00.000Z"
+      },
+      {
+        "kind": "agent_question",
+        "itemId": "00000000-0000-4000-8000-000000000016",
+        "displayId": "FAC-7",
+        "title": "asking a question",
+        "reason": "The agent asked a question and waits for your answer (2 open, the oldest is shown).",
+        "since": "2026-11-17T10:00:00.000Z",
+        "question": {
+          "questionId": "00000000-0000-4000-8000-000000000018",
+          "prompt": "Oldest?",
+          "options": [
+            {
+              "id": "a",
+              "label": "Option A"
+            },
+            {
+              "id": "b",
+              "label": "Option B",
+              "detail": "More work"
+            }
+          ],
+          "defaultOptionId": "a"
+        }
+      },
+      {
+        "kind": "merge_approval",
+        "itemId": "00000000-0000-4000-8000-000000000020",
+        "displayId": "FAC-8",
+        "title": "merge approval waits",
+        "reason": "Merge approval waits for a founder: pull request #7 at aaaaaaa.",
+        "since": "2026-11-17T11:15:00.000Z",
+        "merge": {
+          "pullRequestUrl": "https://github.com/acme/web/pull/7",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "number": 7,
+          "isDraft": false
+        }
+      },
+      {
+        "kind": "stuck_attempt",
+        "itemId": "00000000-0000-4000-8000-000000000011",
+        "displayId": "FAC-5",
+        "title": "attempt stale",
+        "reason": "Attempt 1 has not reported since its lease ran out.",
+        "since": "2026-11-17T11:50:00.000Z"
+      }
+    ]
+  },
+  "boardClaim": {
+    "now": "2026-11-17T12:00:00.000Z",
+    "repos": ["Acme/Docs", "acme/web"],
+    "dispatch": "claim",
+    "columns": [
+      {
+        "key": "triage",
+        "label": "Triage",
+        "count": 3,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "number": 2,
+            "displayId": "FAC-2",
+            "title": "a bare signal",
+            "repo": "Acme/Docs",
+            "source": "github_issue",
+            "state": "signal",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for triage"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "number": 1,
+            "displayId": "FAC-1",
+            "title": "triage with a signal",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "triage",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for a founder to start"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "GitHub issue #1 opened by octo",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000048",
+            "number": 14,
+            "displayId": "FAC-14",
+            "title": "merged elsewhere",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "triage",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "waits for a founder to start"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 31,
+              "url": "https://github.com/acme/web/pull/31",
+              "state": "merged",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "fixing",
+        "label": "Fixing",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000013",
+            "number": 6,
+            "displayId": "FAC-6",
+            "title": "attempt exhausted",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "attempt 2 of 2"
+            },
+            "attention": "attempt_budget",
+            "waitingSince": "2026-11-17T09:00:00.000Z",
+            "attempts": {
+              "used": 2,
+              "limit": 2,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T09:00:00.000Z",
+            "stateChangedAt": "2026-11-17T09:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000016",
+            "number": 7,
+            "displayId": "FAC-7",
+            "title": "asking a question",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "asking you",
+              "tone": "amber",
+              "detail": "waits for your answer"
+            },
+            "attention": "agent_question",
+            "waitingSince": "2026-11-17T10:00:00.000Z",
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T08:00:00.000Z",
+            "stateChangedAt": "2026-11-17T08:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000011",
+            "number": 5,
+            "displayId": "FAC-5",
+            "title": "attempt stale",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "attempt stopped reporting"
+            },
+            "attention": "stuck_attempt",
+            "waitingSince": "2026-11-17T11:50:00.000Z",
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:00:00.000Z",
+            "stateChangedAt": "2026-11-17T10:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000009",
+            "number": 4,
+            "displayId": "FAC-4",
+            "title": "attempt running",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "attempt",
+            "cycle": 1,
+            "card": {
+              "label": "running",
+              "tone": "blue",
+              "detail": "fixer · attempt 1 of 3"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": 3,
+              "running": true
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000005",
+            "number": 3,
+            "displayId": "FAC-3",
+            "title": "plan with a contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "plan",
+            "cycle": 1,
+            "card": {
+              "label": "queued",
+              "tone": "dim",
+              "detail": "attempt requested · waits to be claimed"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": 3,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "in_review",
+        "label": "In review",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000020",
+            "number": 8,
+            "displayId": "FAC-8",
+            "title": "merge approval waits",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "needs you",
+              "tone": "amber",
+              "detail": "merge approval"
+            },
+            "attention": "merge_approval",
+            "waitingSince": "2026-11-17T11:15:00.000Z",
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 7,
+              "url": "https://github.com/acme/web/pull/7",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "first signal wins",
+            "createdAt": "2026-11-17T07:00:00.000Z",
+            "stateChangedAt": "2026-11-17T07:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000034",
+            "number": 11,
+            "displayId": "FAC-11",
+            "title": "approval for an old head",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 9,
+              "url": "https://github.com/acme/web/pull/9",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000032",
+            "number": 10,
+            "displayId": "FAC-10",
+            "title": "approved fix, no pull request",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · waits for a pull request"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000029",
+            "number": 9,
+            "displayId": "FAC-9",
+            "title": "approved fix, no approval",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 8,
+              "url": "https://github.com/acme/web/pull/8",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T12:00:00.000Z",
+            "stateChangedAt": "2026-11-17T12:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000038",
+            "number": 12,
+            "displayId": "FAC-12",
+            "title": "second cycle",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "review",
+            "cycle": 2,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "reviewer approved · no merge approval is waiting for this head"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 22,
+              "url": "https://github.com/acme/web/pull/22",
+              "state": "open",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "verifying",
+        "label": "Verifying",
+        "count": 4,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000060",
+            "number": 18,
+            "displayId": "FAC-18",
+            "title": "window running",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "watching",
+              "tone": "teal",
+              "detail": "verifier · 23h00m left"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000044",
+            "number": 13,
+            "displayId": "FAC-13",
+            "title": "deploying",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "deploy",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "dim",
+              "detail": "merged · deploy not observed"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": {
+              "number": 30,
+              "url": "https://github.com/acme/web/pull/30",
+              "state": "merged",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T10:00:00.000Z",
+            "stateChangedAt": "2026-11-17T10:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000054",
+            "number": 16,
+            "displayId": "FAC-16",
+            "title": "window ended",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "amber",
+              "detail": "window ended · signal recurrence pending"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-16T10:01:00.000Z",
+            "stateChangedAt": "2026-11-17T09:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000058",
+            "number": 17,
+            "displayId": "FAC-17",
+            "title": "window ended, no contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "verify",
+            "cycle": 1,
+            "card": {
+              "label": "waiting",
+              "tone": "amber",
+              "detail": "window ended · no contract to verify"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T08:00:00.000Z",
+            "stateChangedAt": "2026-11-17T08:00:00.000Z"
+          }
+        ]
+      },
+      {
+        "key": "done_today",
+        "label": "Done today",
+        "count": 5,
+        "items": [
+          {
+            "id": "00000000-0000-4000-8000-000000000076",
+            "number": 23,
+            "displayId": "FAC-23",
+            "title": "reopened today",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "reopened",
+            "cycle": 1,
+            "card": {
+              "label": "reopened",
+              "tone": "coral",
+              "detail": "back in triage"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T11:10:00.000Z",
+            "stateChangedAt": "2026-11-17T11:10:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000073",
+            "number": 22,
+            "displayId": "FAC-22",
+            "title": "stopped today",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "stopped",
+            "cycle": 1,
+            "card": {
+              "label": "stopped",
+              "tone": "dim",
+              "detail": "stopped by a founder"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 1,
+              "limit": null,
+              "running": true
+            },
+            "pullRequest": {
+              "number": 40,
+              "url": "https://github.com/acme/web/pull/40",
+              "state": "closed",
+              "isDraft": false
+            },
+            "summary": "",
+            "createdAt": "2026-11-17T11:00:00.000Z",
+            "stateChangedAt": "2026-11-17T11:00:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000070",
+            "number": 21,
+            "displayId": "FAC-21",
+            "title": "done, no contract",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "window passed · no contract recorded"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "signal of a done item",
+            "createdAt": "2026-11-17T10:50:00.000Z",
+            "stateChangedAt": "2026-11-17T10:50:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000068",
+            "number": 20,
+            "displayId": "FAC-20",
+            "title": "done with recurrence",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "no recurrence in 6 h"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:40:00.000Z",
+            "stateChangedAt": "2026-11-17T10:40:00.000Z"
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000063",
+            "number": 19,
+            "displayId": "FAC-19",
+            "title": "done and verified",
+            "repo": "acme/web",
+            "source": "github_issue",
+            "state": "done",
+            "cycle": 1,
+            "card": {
+              "label": "verified",
+              "tone": "teal",
+              "detail": "window passed · ci"
+            },
+            "attention": null,
+            "waitingSince": null,
+            "attempts": {
+              "used": 0,
+              "limit": null,
+              "running": false
+            },
+            "pullRequest": null,
+            "summary": "",
+            "createdAt": "2026-11-17T10:30:00.000Z",
+            "stateChangedAt": "2026-11-17T10:30:00.000Z"
+          }
+        ]
+      }
+    ],
+    "stats": {
+      "inFlight": 17,
+      "runningAttempts": 1,
+      "needsYou": 4,
+      "oldestWaitingMinutes": 180,
+      "resolvedToday": 3,
+      "verifiedToday": 1,
+      "watching": 3,
+      "reopened": 1,
+      "latestReopened": {
+        "displayId": "FAC-23",
+        "reason": "It was reopened."
+      }
+    },
+    "needsYou": [
+      {
+        "kind": "attempt_budget",
+        "itemId": "00000000-0000-4000-8000-000000000013",
+        "displayId": "FAC-6",
+        "title": "attempt exhausted",
+        "reason": "Used 2 of 2 fix attempts this cycle; the newest was rejected.",
+        "since": "2026-11-17T09:00:00.000Z"
+      },
+      {
+        "kind": "agent_question",
+        "itemId": "00000000-0000-4000-8000-000000000016",
+        "displayId": "FAC-7",
+        "title": "asking a question",
+        "reason": "The agent asked a question and waits for your answer (2 open, the oldest is shown).",
+        "since": "2026-11-17T10:00:00.000Z",
+        "question": {
+          "questionId": "00000000-0000-4000-8000-000000000018",
+          "prompt": "Oldest?",
+          "options": [
+            {
+              "id": "a",
+              "label": "Option A"
+            },
+            {
+              "id": "b",
+              "label": "Option B",
+              "detail": "More work"
+            }
+          ],
+          "defaultOptionId": "a"
+        }
+      },
+      {
+        "kind": "merge_approval",
+        "itemId": "00000000-0000-4000-8000-000000000020",
+        "displayId": "FAC-8",
+        "title": "merge approval waits",
+        "reason": "Merge approval waits for a founder: pull request #7 at aaaaaaa.",
+        "since": "2026-11-17T11:15:00.000Z",
+        "merge": {
+          "pullRequestUrl": "https://github.com/acme/web/pull/7",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "number": 7,
+          "isDraft": false
+        }
+      },
+      {
+        "kind": "stuck_attempt",
+        "itemId": "00000000-0000-4000-8000-000000000011",
+        "displayId": "FAC-5",
+        "title": "attempt stale",
+        "reason": "Attempt 1 has not reported since its lease ran out.",
+        "since": "2026-11-17T11:50:00.000Z"
+      }
+    ]
+  },
+  "status": {
+    "pendingProposals": 0,
+    "runners": [
+      {
+        "runner": "eve",
+        "lastStartedAt": null,
+        "lastOutcome": null
+      },
+      {
+        "runner": "sandbox",
+        "lastStartedAt": null,
+        "lastOutcome": null
+      },
+      {
+        "runner": "box",
+        "lastStartedAt": null,
+        "lastOutcome": null
+      }
+    ],
+    "allowance": {
+      "day": "2026-11-17",
+      "spent": 0,
+      "reserved": 0,
+      "granted": 0,
+      "remaining": 100000
+    },
+    "work": {
+      "inFlight": 17,
+      "needsYou": 4,
+      "pendingMergeApprovals": 1,
+      "openQuestions": 3
+    },
+    "autonomy": {
+      "paused": false
+    }
+  },
+  "list": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "number": 1,
+      "displayId": "FAC-1",
+      "title": "triage with a signal",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "triage",
+      "cycle": 1,
+      "card": {
+        "label": "queued",
+        "tone": "dim",
+        "detail": "waits for a founder to start"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "GitHub issue #1 opened by octo",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004",
+      "number": 2,
+      "displayId": "FAC-2",
+      "title": "a bare signal",
+      "repo": "Acme/Docs",
+      "source": "github_issue",
+      "state": "signal",
+      "cycle": 1,
+      "card": {
+        "label": "queued",
+        "tone": "dim",
+        "detail": "waits for triage"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005",
+      "number": 3,
+      "displayId": "FAC-3",
+      "title": "plan with a contract",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "plan",
+      "cycle": 1,
+      "card": {
+        "label": "queued",
+        "tone": "dim",
+        "detail": "attempt requested · waits to be claimed"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": 3,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000009",
+      "number": 4,
+      "displayId": "FAC-4",
+      "title": "attempt running",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "attempt",
+      "cycle": 1,
+      "card": {
+        "label": "running",
+        "tone": "blue",
+        "detail": "fixer · attempt 1 of 3"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": 3,
+        "running": true
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000011",
+      "number": 5,
+      "displayId": "FAC-5",
+      "title": "attempt stale",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "attempt",
+      "cycle": 1,
+      "card": {
+        "label": "needs you",
+        "tone": "amber",
+        "detail": "attempt stopped reporting"
+      },
+      "attention": "stuck_attempt",
+      "waitingSince": "2026-11-17T11:50:00.000Z",
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T10:00:00.000Z",
+      "stateChangedAt": "2026-11-17T10:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000013",
+      "number": 6,
+      "displayId": "FAC-6",
+      "title": "attempt exhausted",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "attempt",
+      "cycle": 1,
+      "card": {
+        "label": "needs you",
+        "tone": "amber",
+        "detail": "attempt 2 of 2"
+      },
+      "attention": "attempt_budget",
+      "waitingSince": "2026-11-17T09:00:00.000Z",
+      "attempts": {
+        "used": 2,
+        "limit": 2,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T09:00:00.000Z",
+      "stateChangedAt": "2026-11-17T09:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000016",
+      "number": 7,
+      "displayId": "FAC-7",
+      "title": "asking a question",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "attempt",
+      "cycle": 1,
+      "card": {
+        "label": "asking you",
+        "tone": "amber",
+        "detail": "waits for your answer"
+      },
+      "attention": "agent_question",
+      "waitingSince": "2026-11-17T10:00:00.000Z",
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T08:00:00.000Z",
+      "stateChangedAt": "2026-11-17T08:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000020",
+      "number": 8,
+      "displayId": "FAC-8",
+      "title": "merge approval waits",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "review",
+      "cycle": 1,
+      "card": {
+        "label": "needs you",
+        "tone": "amber",
+        "detail": "merge approval"
+      },
+      "attention": "merge_approval",
+      "waitingSince": "2026-11-17T11:15:00.000Z",
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 7,
+        "url": "https://github.com/acme/web/pull/7",
+        "state": "open",
+        "isDraft": false
+      },
+      "summary": "first signal wins",
+      "createdAt": "2026-11-17T07:00:00.000Z",
+      "stateChangedAt": "2026-11-17T07:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000029",
+      "number": 9,
+      "displayId": "FAC-9",
+      "title": "approved fix, no approval",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "review",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "dim",
+        "detail": "reviewer approved · no merge approval is waiting for this head"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 8,
+        "url": "https://github.com/acme/web/pull/8",
+        "state": "open",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000032",
+      "number": 10,
+      "displayId": "FAC-10",
+      "title": "approved fix, no pull request",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "review",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "dim",
+        "detail": "reviewer approved · waits for a pull request"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000034",
+      "number": 11,
+      "displayId": "FAC-11",
+      "title": "approval for an old head",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "review",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "dim",
+        "detail": "reviewer approved · no merge approval is waiting for this head"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 9,
+        "url": "https://github.com/acme/web/pull/9",
+        "state": "open",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T12:00:00.000Z",
+      "stateChangedAt": "2026-11-17T12:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000038",
+      "number": 12,
+      "displayId": "FAC-12",
+      "title": "second cycle",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "review",
+      "cycle": 2,
+      "card": {
+        "label": "waiting",
+        "tone": "dim",
+        "detail": "reviewer approved · no merge approval is waiting for this head"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 22,
+        "url": "https://github.com/acme/web/pull/22",
+        "state": "open",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T11:00:00.000Z",
+      "stateChangedAt": "2026-11-17T11:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000044",
+      "number": 13,
+      "displayId": "FAC-13",
+      "title": "deploying",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "deploy",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "dim",
+        "detail": "merged · deploy not observed"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 30,
+        "url": "https://github.com/acme/web/pull/30",
+        "state": "merged",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T10:00:00.000Z",
+      "stateChangedAt": "2026-11-17T10:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000048",
+      "number": 14,
+      "displayId": "FAC-14",
+      "title": "merged elsewhere",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "triage",
+      "cycle": 1,
+      "card": {
+        "label": "queued",
+        "tone": "dim",
+        "detail": "waits for a founder to start"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 31,
+        "url": "https://github.com/acme/web/pull/31",
+        "state": "merged",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T11:00:00.000Z",
+      "stateChangedAt": "2026-11-17T11:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000051",
+      "number": 15,
+      "displayId": "FAC-15",
+      "title": "off the board, merged today",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "stopped",
+      "cycle": 1,
+      "card": {
+        "label": "stopped",
+        "tone": "dim",
+        "detail": "stopped by a founder"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": {
+        "number": 32,
+        "url": "https://github.com/acme/web/pull/32",
+        "state": "merged",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-16T23:00:00.000Z",
+      "stateChangedAt": "2026-11-16T23:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000054",
+      "number": 16,
+      "displayId": "FAC-16",
+      "title": "window ended",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "verify",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "amber",
+        "detail": "window ended · signal recurrence pending"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-16T10:01:00.000Z",
+      "stateChangedAt": "2026-11-17T09:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000058",
+      "number": 17,
+      "displayId": "FAC-17",
+      "title": "window ended, no contract",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "verify",
+      "cycle": 1,
+      "card": {
+        "label": "waiting",
+        "tone": "amber",
+        "detail": "window ended · no contract to verify"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T08:00:00.000Z",
+      "stateChangedAt": "2026-11-17T08:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000060",
+      "number": 18,
+      "displayId": "FAC-18",
+      "title": "window running",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "verify",
+      "cycle": 1,
+      "card": {
+        "label": "watching",
+        "tone": "teal",
+        "detail": "verifier · 23h00m left"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T11:00:00.000Z",
+      "stateChangedAt": "2026-11-17T11:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000063",
+      "number": 19,
+      "displayId": "FAC-19",
+      "title": "done and verified",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "done",
+      "cycle": 1,
+      "card": {
+        "label": "verified",
+        "tone": "teal",
+        "detail": "window passed · ci"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T10:30:00.000Z",
+      "stateChangedAt": "2026-11-17T10:30:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000068",
+      "number": 20,
+      "displayId": "FAC-20",
+      "title": "done with recurrence",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "done",
+      "cycle": 1,
+      "card": {
+        "label": "verified",
+        "tone": "teal",
+        "detail": "no recurrence in 6 h"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T10:40:00.000Z",
+      "stateChangedAt": "2026-11-17T10:40:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000070",
+      "number": 21,
+      "displayId": "FAC-21",
+      "title": "done, no contract",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "done",
+      "cycle": 1,
+      "card": {
+        "label": "verified",
+        "tone": "teal",
+        "detail": "window passed · no contract recorded"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "signal of a done item",
+      "createdAt": "2026-11-17T10:50:00.000Z",
+      "stateChangedAt": "2026-11-17T10:50:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000073",
+      "number": 22,
+      "displayId": "FAC-22",
+      "title": "stopped today",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "stopped",
+      "cycle": 1,
+      "card": {
+        "label": "stopped",
+        "tone": "dim",
+        "detail": "stopped by a founder"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 1,
+        "limit": null,
+        "running": true
+      },
+      "pullRequest": {
+        "number": 40,
+        "url": "https://github.com/acme/web/pull/40",
+        "state": "closed",
+        "isDraft": false
+      },
+      "summary": "",
+      "createdAt": "2026-11-17T11:00:00.000Z",
+      "stateChangedAt": "2026-11-17T11:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000076",
+      "number": 23,
+      "displayId": "FAC-23",
+      "title": "reopened today",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "reopened",
+      "cycle": 1,
+      "card": {
+        "label": "reopened",
+        "tone": "coral",
+        "detail": "back in triage"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-17T11:10:00.000Z",
+      "stateChangedAt": "2026-11-17T11:10:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000078",
+      "number": 24,
+      "displayId": "FAC-24",
+      "title": "done yesterday",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "done",
+      "cycle": 1,
+      "card": {
+        "label": "verified",
+        "tone": "teal",
+        "detail": "window passed · no contract recorded"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-16T23:00:00.000Z",
+      "stateChangedAt": "2026-11-16T23:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000079",
+      "number": 25,
+      "displayId": "FAC-25",
+      "title": "stopped yesterday",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "stopped",
+      "cycle": 1,
+      "card": {
+        "label": "stopped",
+        "tone": "dim",
+        "detail": "stopped by a founder"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-16T22:00:00.000Z",
+      "stateChangedAt": "2026-11-16T22:00:00.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000080",
+      "number": 26,
+      "displayId": "FAC-26",
+      "title": "reopened yesterday",
+      "repo": "acme/web",
+      "source": "github_issue",
+      "state": "reopened",
+      "cycle": 1,
+      "card": {
+        "label": "reopened",
+        "tone": "coral",
+        "detail": "back in triage"
+      },
+      "attention": null,
+      "waitingSince": null,
+      "attempts": {
+        "used": 0,
+        "limit": null,
+        "running": false
+      },
+      "pullRequest": null,
+      "summary": "",
+      "createdAt": "2026-11-16T21:00:00.000Z",
+      "stateChangedAt": "2026-11-16T21:00:00.000Z"
+    }
+  ]
+}
