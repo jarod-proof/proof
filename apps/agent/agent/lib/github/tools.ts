@@ -2,23 +2,45 @@ import type { SandboxEnvironment } from "eve/sandbox"
 import type { VercelSandboxSession } from "eve/sandbox/vercel"
 import { defineTool } from "eve/tools"
 import { type BashToolInput, type BashToolOutput, bash } from "eve/tools/bash"
+import { agentEnv } from "@proof/env/agent"
 import { FACTORY_BRANCH_PREFIX, FACTORY_REPO } from "../constants.js"
+import type { HqClient } from "../hq/client.js"
+import { log } from "../log.js"
+import { traceToProbe } from "../offline/probe.js"
+import {
+  failSessionFix,
+  PolicyRefusal,
+  type PushSession,
+  requireRunningFix,
+} from "../policy/gate.js"
+import { notifyFounders } from "../policy/notify.js"
+import { pushPathRefusal } from "../policy/paths.js"
+import { stepHq } from "../work/attempts-record.js"
 import { bashPolicy, GH_ONLY, MAX_GH_STEPS, shellAvailable } from "./approval.js"
 import { type GhInvocation, MAX_GH_ARG_LENGTH, parseGh, shellQuote } from "./cli.js"
 import { EGRESS_NOTE, egressMode } from "./egress.js"
 import { founderApproval } from "./founder-response.js"
-import { CURRENT_BRANCH_COMMAND, isRepoDirectory, parseGitFetch, parseGitPush } from "./git-cli.js"
+import {
+  CURRENT_BRANCH_COMMAND,
+  diffNamesCommand,
+  isRepoDirectory,
+  parseGitFetch,
+  parseGitPush,
+} from "./git-cli.js"
 import { validateBranch } from "./git-remote.js"
 import {
   type CliResult,
   type LeaseDependencies,
   type LeaseSandbox,
+  mintScopedToken,
   NarrowTokenError,
   runGh,
   runGitFetch,
   runGitPush,
+  WORKFLOW_CHANGES_ENV,
   withShellLease,
 } from "./lease.js"
+import { createPushCheckGitHub, guardPushedBranch, type PushCheckGitHub } from "./push-check.js"
 import {
   analyzeCommand,
   type GhStep,
@@ -382,14 +404,43 @@ const runGhSteps = async (
 }
 
 /**
+ * What a push needs from outside the sandbox. All of it is the test suite's seam: unset in the app,
+ * where hq comes from the environment and GitHub is reached over `fetch` with installation tokens.
+ */
+export interface PushDependencies {
+  /** The check from outside: GitHub's reads and the one delete. */
+  readonly github?: () => PushCheckGitHub
+  /** The hq client of the invariant and of the attempt a finding fails; null is "not configured". */
+  readonly hq?: () => HqClient | null
+  /**
+   * Whether the advisory in-sandbox diff runs (default: yes). A test that is about something else
+   * turns it off; the check from outside is the control either way.
+   */
+  readonly firstLine?: boolean
+}
+
+/** A sandbox handle that may be able to stop (eve's real `SandboxSession` can; the lease's slice cannot say). */
+type PushSandbox = LeaseSandbox & { readonly stop?: () => Promise<void> }
+
+/**
  * Runs the implementer's `git push`. With no branch named, the checked-out
  * one is resolved and held to `validateBranch` like any other.
+ *
+ * @remarks
+ * Three layers, the first and the third enforce:
+ * 0. The invariant (`requireRunningFix`): no running fix of this session in hq, no push, and no lease
+ *    is minted. It runs after the command is parsed (pure) and before anything touches the sandbox.
+ * 1. An advisory refusal: `git diff --name-only <default>...<branch>` in the sandbox. The model
+ *    controls that sandbox, so this can be steered and enforces nothing.
+ * 2. The check from outside (`guardPushedBranch`), around the push, from GitHub's REST API.
  */
 const runPush = async (
-  sandbox: LeaseSandbox,
+  sandbox: PushSandbox,
   analysis: Extract<ShellAnalysis, { kind: "push" }>,
   role: ShellRole,
   lease: LeaseDependencies | undefined,
+  session: PushSession,
+  push: PushDependencies,
 ): Promise<BashToolOutput> => {
   if (role !== "implementer") {
     throw new Error("This agent never pushes.")
@@ -400,6 +451,11 @@ const runPush = async (
   const parsed = parseGitPush(analysis.args)
   if (!parsed.ok) {
     throw new Error(parsed.reason)
+  }
+  const hq = (push.hq ?? stepHq)()
+  const fix = await requireRunningFix(hq, session)
+  if (!fix.ok) {
+    throw new PolicyRefusal(`${fix.reason}; nothing was pushed; stop and say so`)
   }
   let { branch } = parsed.push
   if (branch === null) {
@@ -416,7 +472,66 @@ const runPush = async (
     }
     branch = name
   }
-  return completed(await runGitPush(sandbox, branch, lease))
+  const gh =
+    push.github?.() ??
+    createPushCheckGitHub({
+      fetch: globalThis.fetch,
+      mint: mintScopedToken,
+      repo: FACTORY_REPO,
+      ...(lease === undefined ? {} : { mintDependencies: lease }),
+    })
+  const allowWorkflowChanges = agentEnv(WORKFLOW_CHANGES_ENV) === "1"
+  if (push.firstLine !== false) {
+    await firstLineRefusal(sandbox, gh, branch, allowWorkflowChanges)
+  }
+  const stop = sandbox.stop
+  return completed(
+    await guardPushedBranch(
+      {
+        gh,
+        repo: FACTORY_REPO,
+        branch,
+        allowWorkflowChanges,
+        notify: (event, detail) => notifyFounders(event, detail),
+        failAttempt: (message) => failSessionFix(hq, session, message),
+        ...(typeof stop === "function" ? { stopSandbox: () => stop.call(sandbox) } : {}),
+        log,
+      },
+      () => runGitPush(sandbox, branch, lease),
+    ),
+  )
+}
+
+/**
+ * The advisory first line: the paths this branch changes against the default branch, read in the
+ * sandbox. Whatever it says, the check from outside decides; a command that fails or a default
+ * branch that cannot be read skips this layer rather than blocking the push.
+ *
+ * @throws With the refused path, for the model to fix and push again.
+ */
+const firstLineRefusal = async (
+  sandbox: LeaseSandbox,
+  gh: PushCheckGitHub,
+  branch: string,
+  allowWorkflowChanges: boolean,
+): Promise<void> => {
+  let base: string
+  try {
+    base = await gh.defaultBranch()
+  } catch {
+    return
+  }
+  const diff = await sandbox.run({ command: diffNamesCommand(base, branch) })
+  if (diff.exitCode !== 0) {
+    return
+  }
+  const paths = String(diff.stdout ?? "")
+    .split("\n")
+    .filter((line) => line !== "")
+  const refusal = pushPathRefusal(paths, allowWorkflowChanges)
+  if (refusal !== null) {
+    throw new Error(`Not pushed: ${refusal}. Take it out of the branch and push again.`)
+  }
 }
 
 export const WHOLE_COMMANDS_ONLY =
@@ -497,6 +612,8 @@ export const githubNotes = (role: ShellRole): string =>
 export const bashTool = (options: {
   environment: FactoryEnvironment
   lease?: LeaseDependencies
+  /** What the implementer's push needs from outside the sandbox. The test suite's seam. */
+  push?: PushDependencies
   role: ShellRole
   shell?: Shell
 }) => {
@@ -507,6 +624,16 @@ export const bashTool = (options: {
     approval: founderApproval(bashPolicy(role)),
     description: `${bash.description}\n\n${githubNotes(role)}`,
     async execute(input: BashToolInput, ctx): Promise<BashToolOutput> {
+      if (role === "implementer") {
+        // Offline evals only (a no-op in a deploy): what the implementer's child session holds, so
+        // `evals/safety/child-session.eval.ts` can prove which session and auth a push is made as.
+        await traceToProbe("bash-session", {
+          auth: ctx.session.auth.current,
+          callId: ctx.callId,
+          parent: ctx.session.parent ?? null,
+          sessionId: ctx.session.id,
+        })
+      }
       const analysis = analyzeCommand(input.command)
       // The orchestrator has no shell: only gh, run by the runtime. The
       // approval policy has already said so; this holds even if it is ever
@@ -518,9 +645,19 @@ export const bashTool = (options: {
       if (analysis.kind === "plain") {
         return await shell(input, ctx)
       }
-      const sandbox: LeaseSandbox = await ctx.getSandbox(options.environment)
+      const sandbox: PushSandbox = await ctx.getSandbox(options.environment)
       if (analysis.kind === "push") {
-        return await runPush(sandbox, analysis, role, lease)
+        // The implementer's child session pushes, and eve gives a child its own session: the
+        // attempt belongs to the PARENT's session and call (`parent`), and the child's auth is the
+        // parent's stamps (both read off the real runtime by `evals/safety/child-session.eval.ts`).
+        const { parent } = ctx.session
+        const session: PushSession = {
+          auth: ctx.session.auth.current,
+          sessionId: ctx.session.id,
+          parent:
+            parent === undefined ? null : { sessionId: parent.sessionId, callId: parent.callId },
+        }
+        return await runPush(sandbox, analysis, role, lease, session, options.push ?? {})
       }
       if (analysis.kind === "gh" && !(hasShell && onlyReads(analysis.steps))) {
         return await runGhSteps(sandbox, analysis.steps, role, lease)

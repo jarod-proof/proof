@@ -37,7 +37,9 @@ import {
   ticketIdFor,
   ticketSchema,
 } from "../lib/intake/ticket.js"
+import { agentsMayStart } from "../lib/policy/gate.js"
 import { autonomousForTicket } from "../lib/trust.js"
+import { hookHq } from "../lib/work/recorder.js"
 import { agentEnv } from "@proof/env/agent"
 
 /**
@@ -197,6 +199,16 @@ export default defineChannel<IntakeState, { state: IntakeState }>({
       const existing = await resolveSession(address)
       if (existing) {
         return json({ duplicate: true, ok: true, sessionId: existing.id, ticketId }, 200)
+      }
+
+      // An unattended session starts only when hq says yes (the pause, the day's count), failing
+      // closed: hq down, unconfigured or unreadable is a refusal too. Under label dispatch a ticket
+      // session has no work item (nothing claims an attempt for it), so its analyst and implementer
+      // stations are refused later; the route cannot know whether a claim will come and still
+      // answers 202 when hq allows a start.
+      const gate = await agentsMayStart(hookHq())
+      if (!gate.ok) {
+        return json({ code: "agents_unavailable", ok: false }, 503)
       }
 
       const delivery = await from(address).send(renderTicket(ticket), {

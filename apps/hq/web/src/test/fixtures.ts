@@ -1,5 +1,6 @@
 import type {
   AttemptView,
+  AutonomyPolicyView,
   Digest,
   DigestPipeline,
   FactoryStatus,
@@ -7,6 +8,9 @@ import type {
   Policy,
   Proposal,
   QuestionView,
+  ReadinessView,
+  RepoReadinessView,
+  UnlockView,
   WorkBoard,
   WorkItemDetail,
   WorkItemSummary,
@@ -53,6 +57,7 @@ export function factoryStatusFixture(overrides: Partial<FactoryStatus> = {}): Fa
       remainingUsd: 6.2,
     },
     work: { inFlight: 0, needsYou: 0, pendingMergeApprovals: 0, openQuestions: 0 },
+    autonomy: { paused: false },
     ...overrides,
   }
 }
@@ -832,4 +837,356 @@ export function digestPipelineFixture(overrides: Partial<DigestPipeline> = {}): 
     ],
     ...overrides,
   }
+}
+
+// ---- the autonomy policy and readiness (Phase 5) ------------------------------------------------
+
+/**
+ * What a fresh hq replies to `get_autonomy_policy`, value for value (the contract test compares
+ * them): no policy saved (version 0, the defaults), every class observe, nobody paused, no readiness
+ * result, and the founders' decisions as they stand. Autopilot is never on under them.
+ */
+export function autonomyPolicyFixture(
+  overrides: Partial<AutonomyPolicyView> = {},
+): AutonomyPolicyView {
+  const fresh: AutonomyPolicyView = {
+    version: 0,
+    policy: {
+      autonomy: {
+        github_issue: "observe",
+        ci_failure: "observe",
+        manual: "observe",
+        sentry: "observe",
+        posthog: "observe",
+        readiness_setup: "observe",
+      },
+      tiers: {
+        tier1: {
+          paths: [],
+          checks: "e2e plus targeted lower-level tests.",
+        },
+        tier2: {
+          paths: [],
+          journeys: [],
+          checks:
+            "e2e, plus one regression test per fix at the lowest level that reproduces the bug.",
+        },
+        tier3: {
+          checks: "No pre-merge tests. The verification window catches problems.",
+        },
+      },
+      attempts: {
+        perItem: 3,
+        perDay: 40,
+        turnLimit: 60,
+        timeoutMinutes: 20,
+      },
+      headroomReservePercent: 0,
+      autoMerge: {
+        maxDiffLines: 200,
+      },
+      flags: {
+        autoDispatch: false,
+        autoMergeByPolicy: false,
+        defaultAfterTimeout: false,
+        defaultAfterMinutes: 25,
+      },
+      notifications: {
+        tier1_approval: "push",
+        guardrail_tripped: "push",
+        factory_silent: "push",
+        question_no_default: "push",
+        everything_else: "digest",
+      },
+      sandboxTools: [
+        "Read",
+        "Grep",
+        "Edit",
+        "Write",
+        "Bash(pnpm test *)",
+        "Bash(git *)",
+        "Sentry MCP, read only",
+        "PostHog MCP, read only",
+      ],
+    },
+    updatedAt: null,
+    updatedBy: null,
+    decisions: {
+      levelCeiling: {
+        github_issue: "open_pr",
+        ci_failure: "open_pr",
+        manual: "open_pr",
+        sentry: "open_pr",
+        posthog: "open_pr",
+        readiness_setup: "open_pr",
+      },
+      autoDispatch: false,
+      autoMerge: false,
+      defaultAfterTimeout: false,
+    },
+    decisionsHash: "b4db50d3991f9454d86de162a8ec78504baad2344f562e64e46bdc03e34a11dc",
+    neverAutoMerge: [
+      "payments/**",
+      "**/payments/**",
+      "**/billing/**",
+      "auth/**",
+      "**/auth/**",
+      "packages/auth/**",
+      "packages/env/**",
+      "**/migrations/**",
+      "**/drizzle/**",
+      "**/*.sql",
+      "**/.env*",
+      "**/*secret*",
+      "**/*.pem",
+      "**/*.key",
+      "apps/hq/**",
+      "apps/agent/**",
+      "factory/**",
+      ".github/**",
+      ".github",
+      "e2e/acceptance/**",
+      "baseline.toml",
+      "lefthook.yml",
+    ],
+    pause: {
+      paused: false,
+      since: null,
+      by: null,
+      note: null,
+    },
+    autopilot: {
+      on: false,
+      reason: "Agents start work only when a founder asks",
+    },
+    effective: {
+      github_issue: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+      ci_failure: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+      manual: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+      sentry: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+      posthog: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+      readiness_setup: {
+        level: "observe",
+        limitedBy: "policy",
+      },
+    },
+    unlocks: null,
+    enforcement: {
+      attemptsPerItem: "enforced",
+      attemptsPerDay: "enforced",
+      autonomy: "recorded",
+      turnLimit: "recorded",
+      timeoutMinutes: "recorded",
+      headroomReserve: "recorded",
+      notifications: "recorded",
+      sandboxTools: "recorded",
+    },
+  }
+  return { ...fresh, ...overrides }
+}
+
+/** One unlock row, as `get_readiness` lists them: Observe, always reached, unless overridden. */
+export function unlockFixture(overrides: Partial<UnlockView> = {}): UnlockView {
+  return {
+    level: "observe",
+    state: "reached",
+    needs: "Always on.",
+    missing: [],
+    journeys: null,
+    blockedByDecision: false,
+    ...overrides,
+  }
+}
+
+// group, id, name, the static line, the probe kind, attestable: the ten checks, in hq's order
+const READINESS_ROWS: [string, string, string, string, string | null, boolean][] = [
+  [
+    "reproduce",
+    "preview_deploys",
+    "Preview deploy for every PR",
+    "A preview URL is posted on each pull request",
+    "github_deployments",
+    true,
+  ],
+  [
+    "reproduce",
+    "seeded_data",
+    "Seeded test data and accounts",
+    "A reset script gives every run the same data",
+    "repo_files",
+    true,
+  ],
+  [
+    "reproduce",
+    "one_command",
+    "One-command run and test",
+    "One command runs the app and one runs the tests",
+    "repo_files",
+    true,
+  ],
+  [
+    "detect",
+    "source_maps",
+    "Source maps uploaded to Sentry",
+    "Stack traces show the original files",
+    "sentry",
+    true,
+  ],
+  [
+    "detect",
+    "release_tracking",
+    "Release tracking on every deploy",
+    "Each error ties back to a commit",
+    "sentry",
+    true,
+  ],
+  [
+    "detect",
+    "session_replay",
+    "Session replay in PostHog",
+    "Rage clicks link to a recording",
+    "posthog",
+    true,
+  ],
+  [
+    "verify",
+    "e2e_core_journeys",
+    "e2e tests on core journeys",
+    "Every core journey has an end-to-end test",
+    "repo_files",
+    false,
+  ],
+  [
+    "verify",
+    "e2e_on_production",
+    "e2e suite run against production on a schedule",
+    "Without it, silent failures after a deploy go uncaught.",
+    "github_actions",
+    true,
+  ],
+  [
+    "undo",
+    "feature_flags",
+    "Feature flags for risky changes",
+    "The flag provider is wired in and new flags default to off",
+    "repo_files",
+    true,
+  ],
+  [
+    "undo",
+    "revert_rollback",
+    "One-command revert and rollback",
+    "A bad change can be undone with one command",
+    "github_actions",
+    true,
+  ],
+]
+const GROUPS: Record<string, { name: string; why: string }> = {
+  reproduce: { name: "Can reproduce", why: "An agent that cannot reproduce a bug can only guess" },
+  detect: { name: "Can detect", why: "Signals must point at the code" },
+  verify: {
+    name: "Can verify",
+    why: "A fix is only done when something independent checks it",
+  },
+  undo: { name: "Can undo", why: "Every automatic change must be reversible" },
+}
+
+/**
+ * One repo hq knows by its work and has never probed: every check unknown, nothing attested, the
+ * unlocks at Observe and Open PR only, and the one setup a fresh repo is offered.
+ */
+export function repoReadinessFixture(
+  overrides: Partial<RepoReadinessView> = {},
+): RepoReadinessView {
+  const groupIds = ["reproduce", "detect", "verify", "undo"] as const
+  return {
+    repo: "acme/web",
+    probedAt: null,
+    passing: 0,
+    total: 10,
+    groups: groupIds.map((id) => ({
+      id,
+      ...(GROUPS[id] as { name: string; why: string }),
+      checks: READINESS_ROWS.filter((row) => row[0] === id).map(
+        ([, checkId, name, detail, probeKind, attestable]) => ({
+          id: checkId as string,
+          name: name as string,
+          detail: detail as string,
+          finding: null,
+          status: "unknown" as const,
+          source: "none" as const,
+          evidence: [],
+          probedAt: null,
+          attestedBy: null,
+          expiresAt: null,
+          probeKind,
+          attestable,
+        }),
+      ),
+    })),
+    unlocks: [
+      {
+        level: "observe",
+        state: "reached",
+        needs: "Always on.",
+        missing: [],
+        journeys: null,
+        blockedByDecision: false,
+      },
+      {
+        level: "open_pr",
+        state: "reached",
+        needs: "No readiness check: a founder starts it and approves the merge.",
+        missing: [],
+        journeys: null,
+        blockedByDecision: false,
+      },
+      {
+        level: "auto_merge_tier3",
+        state: "locked",
+        needs: "Feature flags and one-command revert both pass, each with a founder's attestation.",
+        missing: ["feature_flags", "revert_rollback"],
+        journeys: null,
+        blockedByDecision: true,
+      },
+      {
+        level: "auto_merge_tier2",
+        state: "locked",
+        needs: "Tier 3, plus e2e covers that journey. Uncovered journeys stay at Open PR.",
+        missing: ["feature_flags", "revert_rollback", "e2e_core_journeys"],
+        journeys: null,
+        blockedByDecision: true,
+      },
+    ],
+    setups: [
+      {
+        checkId: "e2e_on_production",
+        journeyId: null,
+        title: "Run the e2e suite against production on a schedule",
+        open: null,
+      },
+    ],
+    probeRequestedAt: null,
+    ...overrides,
+  }
+}
+
+/** What a fresh hq replies to `get_readiness` for the repo its work names (acme/web). */
+export function readinessFixture(overrides: Partial<ReadinessView> = {}): ReadinessView {
+  return { repos: [repoReadinessFixture()], ...overrides }
 }

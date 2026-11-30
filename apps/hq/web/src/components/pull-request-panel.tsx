@@ -1,4 +1,4 @@
-import { useId } from "react"
+import { type ReactNode, useId } from "react"
 
 import type { PullRequestView, WorkItemDetail } from "../api/schemas"
 import { DEPLOY_GRACE_MINUTES } from "../../../src/work/constants"
@@ -131,6 +131,7 @@ export function PullRequestPanel({
   repo,
   reviewer,
   approvedBy = null,
+  gateNote,
 }: {
   pr: PullRequestView
   mergeApproval: WorkItemDetail["mergeApproval"]
@@ -142,6 +143,11 @@ export function PullRequestPanel({
   reviewer: Reviewer
   /** The approving founder's name, when the page knows it (hq records an id, which is not shown). */
   approvedBy?: string | null
+  /**
+   * What hq's merge verdict says, as a node (Phase 5's `MergeGateNote`), shown with the merge line of
+   * an open pull request, above the Approve control. Omitted: the panel reads as it did.
+   */
+  gateNote?: ReactNode
 }) {
   const headingId = useId()
   const size = sizeOf(pr)
@@ -211,6 +217,7 @@ export function PullRequestPanel({
         )}
       </div>
       <div className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
+        {pr.state === "open" ? gateNote : null}
         <MergeLine
           pr={pr}
           approval={mergeApproval}

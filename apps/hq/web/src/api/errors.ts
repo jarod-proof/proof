@@ -15,6 +15,8 @@ export interface HqErrorInit {
   status: number
   message: string
   code?: string | null
+  /** hq's `hint` (an AppError's), which a refusal uses to name each field. */
+  hint?: string | null
   retryAfterSeconds?: number | null
 }
 
@@ -25,6 +27,8 @@ export class HqError extends Error {
   readonly status: number
   /** The AppError code of `{ error: { code } }` (or better-auth's `{ code }`), when there is one. */
   readonly code: string | null
+  /** hq's hint, as it sent it (plain text; never markup), or null. */
+  readonly hint: string | null
   /** Seconds to wait; set for `rate-limited` only. */
   readonly retryAfterSeconds: number | null
 
@@ -34,6 +38,7 @@ export class HqError extends Error {
     this.kind = init.kind
     this.status = init.status
     this.code = init.code ?? null
+    this.hint = init.hint ?? null
     this.retryAfterSeconds = init.retryAfterSeconds ?? null
   }
 }
@@ -51,8 +56,12 @@ export function isRefusedBody(body: unknown): boolean {
   )
 }
 
-function messageAndCode(body: unknown): { message: string | null; code: string | null } {
-  if (typeof body !== "object" || body === null) return { message: null, code: null }
+function messageAndCode(body: unknown): {
+  message: string | null
+  code: string | null
+  hint: string | null
+} {
+  if (typeof body !== "object" || body === null) return { message: null, code: null, hint: null }
   const record = body as Record<string, unknown>
   // hq's own errors are `{ error: { code, message } }`; better-auth's are `{ code, message }`.
   const inner = typeof record.error === "object" && record.error !== null ? record.error : record
@@ -60,6 +69,7 @@ function messageAndCode(body: unknown): { message: string | null; code: string |
   return {
     message: typeof fields.message === "string" ? fields.message : null,
     code: typeof fields.code === "string" ? fields.code : null,
+    hint: typeof fields.hint === "string" ? fields.hint : null,
   }
 }
 
@@ -76,9 +86,9 @@ function retryAfter(headers: Headers): number {
  * the reply was not JSON.
  */
 export function errorFromReply(status: number, headers: Headers, body: unknown): HqError {
-  const { message, code } = messageAndCode(body)
+  const { message, code, hint } = messageAndCode(body)
   const make = (kind: HqErrorKind, extra: Partial<HqErrorInit> = {}) =>
-    new HqError({ kind, status, code, message: message ?? `hq answered ${status}`, ...extra })
+    new HqError({ kind, status, code, hint, message: message ?? `hq answered ${status}`, ...extra })
 
   if (status >= 500) return make(status === 503 && isRefusedBody(body) ? "refused" : "server")
   if (body === undefined) return make("server")
@@ -92,4 +102,30 @@ export function errorFromReply(status: number, headers: Headers, body: unknown):
   if (status === 409) return make("conflict")
   if (status === 429) return make("rate-limited", { retryAfterSeconds: retryAfter(headers) })
   return make("bad-request")
+}
+
+const UNREADABLE_PREFIX = "The stored policy is unreadable"
+
+/**
+ * hq's fail-closed answer to `get_autonomy_policy` when the stored version does not read: a 500
+ * whose message starts with this sentence. Nothing else is this (a generic 500 is just an error).
+ */
+export function isUnreadablePolicy(error: unknown): error is HqError {
+  return (
+    error instanceof HqError &&
+    error.status === 500 &&
+    error.kind === "server" &&
+    error.message.startsWith(UNREADABLE_PREFIX)
+  )
+}
+
+/**
+ * The stored version hq names in that message (`version 7 does not match ...`), the number a founder
+ * must name twice to replace it. `null` when hq names none (or a version that cannot be saved over,
+ * such as -1): then there is nothing to repair from here.
+ */
+export function unreadableVersion(error: unknown): number | null {
+  if (!isUnreadablePolicy(error)) return null
+  const found = /\bversion (\d+)\b/.exec(error.message)
+  return found ? Number(found[1]) : null
 }

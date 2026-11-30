@@ -27,8 +27,10 @@ import {
   bashTool,
   isApprovedCommand,
   leaseExports,
+  type PushDependencies,
   WHOLE_COMMANDS_ONLY,
 } from "#lib/github/tools.js"
+import type { HqClient } from "#lib/hq/client.js"
 import analystBash from "#subagents/analyst/tools/bash.js"
 import implementerBash from "#subagents/implementer/tools/bash.js"
 import reviewerBash from "#subagents/reviewer/tools/bash.js"
@@ -110,6 +112,47 @@ let sandboxes = 0
 
 /** Stands in for the mounting agent's sandbox environment. */
 const ENVIRONMENT = { environment: "the mounting agent's" }
+
+/**
+ * What the implementer's push asks of the world outside the sandbox: an hq that says this session
+ * has a running fix and may start, and a GitHub whose refs never change under a push. These tests
+ * are about the credential a command gets, so the invariant and the check from outside are
+ * satisfied here and the advisory in-sandbox diff is off (its own suites are
+ * `push-session.test.ts` and `push-check.test.ts`).
+ */
+const OWNER = { sessionId: "wrun_tools", callId: "call_tools" }
+const passingHq = {
+  checkAttemptStart: async () => ({
+    allowed: true,
+    reason: null,
+    message: null,
+    attemptLimit: null,
+  }),
+  listAttempts: async () => [
+    {
+      attemptId: "att_tools",
+      itemId: "item_tools",
+      displayId: "FAC-1",
+      kind: "fix",
+      status: "running",
+      title: "t",
+      repo: "acme/widgets",
+      instructions: null,
+      externalRef: `${OWNER.sessionId}:${OWNER.callId}:implementer`,
+    },
+  ],
+} as unknown as HqClient
+const PUSH_SEAM: PushDependencies = {
+  firstLine: false,
+  hq: () => passingHq,
+  github: () => ({
+    defaultBranch: async () => "main",
+    listRefs: async () => ({ heads: { main: "a".repeat(40) }, tags: {} }),
+    branchTip: async () => "b".repeat(40),
+    compareFiles: async () => ({ files: [], fileCap: 300 }),
+    deleteRef: async () => undefined,
+  }),
+}
 
 /**
  * One sandbox, one minter, one shell, all recording into a single ordered
@@ -202,8 +245,11 @@ const harness = (
         environments.push(environment)
         return sandbox
       },
+      callId: "call_child",
       session: {
         auth: { current: CALLERS[caller], initiator: CALLERS[caller] },
+        id: "sess_child",
+        parent: { ...OWNER, rootSessionId: OWNER.sessionId, turn: { id: "turn_0", sequence: 0 } },
       },
     }) as never
   // A maintainer's session unless a test says otherwise.
@@ -230,6 +276,7 @@ const harness = (
       bashTool({
         environment: ENVIRONMENT as never,
         lease,
+        push: PUSH_SEAM,
         role,
         shell,
       }) as unknown as Tool,
@@ -238,6 +285,7 @@ const harness = (
       bashTool({
         environment: ENVIRONMENT as never,
         lease,
+        push: PUSH_SEAM,
         role,
       }) as unknown as Tool,
   }

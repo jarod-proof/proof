@@ -8,6 +8,7 @@ import { needKey, type NeedsYouActions } from "../components/needs-you-card"
 import { ErrorBlock, LoadingBlock } from "../components/states"
 import { useHq } from "../lib/use-hq"
 import { useOneWrite } from "../lib/use-one-write"
+import { AutopilotBadge, PauseSwitch } from "./pause"
 import { WorkPage } from "../pages/work-page"
 
 /** The search asks for this many matches (hq's maximum); more are said to exist. */
@@ -115,6 +116,8 @@ export function Work() {
         })
       }
       actions={actions}
+      autopilot={<AutopilotBadge />}
+      pauseControl={<PauseSwitch />}
     />
   )
 }

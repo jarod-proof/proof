@@ -13,6 +13,8 @@ import {
   FACTORY_BRANCH_PREFIX,
   FACTORY_LABEL,
 } from "../constants.js"
+import { log } from "../log.js"
+import { agentsMayStart } from "../policy/gate.js"
 import { stampAutonomous, stampIssueIntake, stampSummary, stampTrusted } from "../trust.js"
 import { hookHq, recordSafely } from "../work/recorder.js"
 import {
@@ -162,6 +164,29 @@ export const PR_SUMMARY_TASK = [
 ].join("\n\n")
 
 /**
+ * Whether the dispatch a hook just decided may go ahead: hq's policy (the pause, the day's count),
+ * asked AFTER the signal was recorded, so recording is never blocked by it. Fails closed: a
+ * refusal, hq down, a timeout (the hooks' client gives up after 3 s), a reply it cannot read and an
+ * hq that is not configured all mean no dispatch. Never throws: a throwing hook fails the turn.
+ */
+const mayDispatch = async (what: string): Promise<boolean> => {
+  try {
+    const verdict = await agentsMayStart(hookHq())
+    if (verdict.ok) {
+      return true
+    }
+    try {
+      log.warn(`policy: the ${what} was not dispatched`, verdict.reason)
+    } catch {
+      // A logger that fails must not change the decision.
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
  * Red CI on one of the factory's own pull requests: dispatches an unattended
  * fix run, anchored to that pull request. Suites on branches people pushed
  * never dispatch.
@@ -170,7 +195,8 @@ export const PR_SUMMARY_TASK = [
  * After the dispatch is decided (unchanged), the suite is also recorded in hq: a failure on the
  * default branch with no pull request is a `ci_failure` signal, and a completed suite on a factory
  * branch's pull request updates that pull request's checks. Recording never changes the result and
- * never throws.
+ * never throws. A dispatch is then held to hq's policy (`mayDispatch`): paused, over the day's
+ * count, or hq that cannot be asked returns null and starts nothing.
  *
  * @returns The run to start, or null to acknowledge the event without one.
  */
@@ -192,7 +218,7 @@ export const onCheckSuite = async (
     const checks = suiteChecks(facts)
     return checks === null ? null : hq.recordPullRequest(checks)
   })
-  return result
+  return result !== null && !(await mayDispatch("CI fix run")) ? null : result
 }
 
 const checkSuiteDispatch = (
@@ -224,6 +250,10 @@ const checkSuiteDispatch = (
  * A mention of the factory: dispatches an attended, trusted run, but only
  * for commenters the repository trusts (owner, member, collaborator).
  *
+ * @remarks
+ * Not gated at the hook: a mention starts no attempt (a person is talking), and any push it leads
+ * to meets the station gate (`beginStation`, pause and the day's count) and the push invariant.
+ *
  * @returns The run to start, or null to acknowledge the event without one.
  */
 export const onComment = async (
@@ -251,7 +281,9 @@ export const onComment = async (
  * The issue is also recorded in hq as a signal when a trusted party is behind it: an issue opened
  * or reopened by an owner, member or collaborator, or labeled by a verified labeler (the answer
  * the dispatch already needed, asked once). A stranger's issue on the public repo records nothing.
- * Recording never changes the result and never throws.
+ * Recording never changes the result and never throws. The label IS the dispatch in label mode, so
+ * hq's policy gates it (`mayDispatch`): paused, over the day's count, or hq that cannot be asked
+ * returns null and starts nothing.
  *
  * @returns The run to start, or null to acknowledge the event without one.
  */
@@ -283,7 +315,7 @@ export const onIssue = async (
     const signal = issueSignal(readIssueFacts(ctx, issue, labeledByTrusted))
     return signal === null ? null : hq.recordSignal(signal)
   })
-  return result
+  return result !== null && !(await mayDispatch("labeled issue")) ? null : result
 }
 
 /**
@@ -299,7 +331,9 @@ export const onIssue = async (
  *
  * Every event for one of the factory's own pull requests (any action, bot senders included) is
  * also recorded in hq, in full, once the dispatch is decided; a fork's `agent/...` branch is not
- * one of them. Recording never changes the result and never throws.
+ * one of them. Recording never changes the result and never throws. Not gated by hq's policy: a
+ * summary-only run starts no attempt and can build nothing (`stationPolicy` denies it the
+ * stations), and reads stay open.
  *
  * @returns The run to start, or null to acknowledge the event without one.
  */

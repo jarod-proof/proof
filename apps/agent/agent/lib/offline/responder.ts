@@ -24,8 +24,8 @@ const slugOf = (text: string): string =>
     .replace(/^-+|-+$/g, "")
     .slice(0, 60) || "note"
 
-const SCENARIO = /\[records-attempts:(ok|fail|limit|ask)\]/
-const STATION = /\[station:(analyst|implementer|reviewer)(:prose)?\]/
+const SCENARIO = /\[records-attempts:(ok|fail|limit|ask|child)\]/
+const STATION = /\[station:(analyst|implementer|reviewer)(:prose|:bash)?\]/
 
 /** The commit the scripted reviewer says it read (`git rev-parse HEAD`); the eval checks it is kept. */
 export const READ_SHA = "b".repeat(40)
@@ -70,6 +70,9 @@ const RECORDS_ATTEMPTS_PLAN = {
   fail: ["run_analyst"],
   limit: ["run_implementer"],
   ask: ["run_implementer", "ask_founder"],
+  // The implementer's child session runs one shell command (`bash` tool) before it answers, so the
+  // `child-session` eval can read what that tool's context holds (`lib/github/tools.ts` traces it).
+  child: ["run_implementer"],
 } as const
 
 /**
@@ -86,7 +89,10 @@ async function recordsAttempts(
   if (station?.[1]) {
     // The structured answer is the input of eve's `eve__reply` tool (its schema is the station's);
     // prose is what a station that ignored the structure would say, which eve settles as failed.
-    return station[2]
+    if (station[2] === ":bash" && request.toolResults.length === 0) {
+      return { toolCalls: [{ name: "bash", input: { command: "true" } }] }
+    }
+    return station[2] === ":prose"
       ? "I looked at it and I think the answer is yes."
       : {
           toolCalls: [
@@ -116,7 +122,7 @@ async function recordsAttempts(
           defaultOptionId: "patch",
         }
       : {
-          message: `[station:${next.slice(4)}${scenario === "fail" ? ":prose" : ""}] Work on the item.`,
+          message: `[station:${next.slice(4)}${scenario === "fail" ? ":prose" : ""}${scenario === "child" ? ":bash" : ""}] Work on the item.`,
         }
   return { toolCalls: [{ name: next, input }] }
 }

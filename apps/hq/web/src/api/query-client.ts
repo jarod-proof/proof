@@ -1,12 +1,14 @@
 import { QueryCache, QueryClient } from "@tanstack/react-query"
 
-import { HqError } from "./errors"
+import { HqError, isUnreadablePolicy } from "./errors"
 import { hqKeys } from "./query-keys"
 
 const MAX_QUERY_RETRIES = 2
 
 /** Only a flaky network or a failing server is worth asking again; a refusal never changes. */
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  // An unreadable stored policy stays unreadable: the repair screen answers at once.
+  if (isUnreadablePolicy(error)) return false
   return (
     error instanceof HqError &&
     (error.kind === "unreachable" || error.kind === "server") &&

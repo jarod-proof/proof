@@ -20,4 +20,11 @@ export const log = {
       typeof message === "string" ? message : "warning",
     )
   },
+  /** A guardrail that tripped or a control that failed: never silent, whatever else happens. */
+  error(message: unknown, ...details: unknown[]): void {
+    logger.error(
+      { details: details.map(describe) },
+      typeof message === "string" ? message : "error",
+    )
+  },
 }

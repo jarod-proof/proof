@@ -34,6 +34,11 @@ function hqOn(handler: Handler = happy) {
   vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
     const path = new URL(url).pathname
     const body = JSON.parse(init.body as string)
+    // The dispatching hooks ask "may agents start?" after they record: the fake hq says yes, and
+    // that question is not a recording (`tests/github/hooks-policy.test.ts` is where it says no).
+    if (path === "/v1/autonomy/attempt-checks" && handler === happy) {
+      return json({ allowed: true, reason: null, message: null, attemptLimit: null })
+    }
     calls.push({
       method: path === "/v1/signals" ? "recordSignal" : "recordPullRequest",
       input: body,
@@ -501,11 +506,13 @@ describe("hooks never throw and recording never changes a result", () => {
   ]
 
   test.each(failures)(
-    "with hq answering %s, every hook returns its result and throws nothing",
+    "with hq answering %s, no hook throws, the dispatching hooks return null and the others return their result",
     async (_name, fail) => {
       hqOn(fail)
       const labeled = issueEvent("labeled", { labels: [{ name: "agent:build" }] })
-      expect(await onIssue(context().ctx, labeled)).not.toBeNull()
+      // K4 (Phase 5): the two dispatching hooks now fail CLOSED when hq cannot say yes, so a
+      // failing hq returns null for them, and still never throws. Every other result is as before.
+      expect(await onIssue(context().ctx, labeled)).toBeNull()
       expect(await onIssue(context().ctx, issueEvent("opened"))).toBeNull()
       expect(await onCheckSuite(context().ctx, suiteEvent())).toBeNull()
       expect(
@@ -513,7 +520,7 @@ describe("hooks never throw and recording never changes a result", () => {
           context().ctx,
           suiteEvent({ pullRequests: [34], raw: { head_branch: "agent/bug-y" } }),
         ),
-      ).not.toBeNull()
+      ).toBeNull()
       expect(await onPullRequest(context({ senderType: "Bot" }).ctx, prEvent("opened"))).toBeNull()
       expect(await onPullRequest(context().ctx, prEvent("opened"))).not.toBeNull()
       expect(recorderStats().dropped).toBe(6)

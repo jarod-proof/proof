@@ -3,6 +3,15 @@ import "../zod-config"
 import { z } from "zod"
 
 import {
+  LEVELS,
+  NOTIFICATION_CHANNELS,
+  NOTIFICATION_EVENTS,
+  type NotificationEvent,
+  SIGNAL_CLASSES,
+  type SignalClass,
+} from "../../../src/policy/constants"
+
+import {
   attemptView,
   contractItemView,
   digestPipeline,
@@ -99,6 +108,8 @@ export const factoryStatusSchema = z.object({
     })
     .nullable()
     .optional(),
+  // The kill switch, always sent (hq's own read of it, so it needs no readable policy).
+  autonomy: z.object({ paused: z.boolean() }),
 })
 export type FactoryStatus = z.infer<typeof factoryStatusSchema>
 
@@ -223,3 +234,232 @@ export const errorEnvelopeSchema = z.object({
 export const authErrorSchema = z.object({ message: z.string(), code: z.string().optional() })
 /** What a refused boot answers: a string `error`, no code. */
 export const refusedBodySchema = z.object({ error: z.literal("service unavailable") })
+
+// ---- autonomy and readiness (Phase 5) ---------------------------------------------------------
+// What hq's operations of operations/autonomy.ts, enforce.ts and readiness.ts answer, as the client
+// parses it. They cannot be hq's own output schemas (those files import the data layer), so the
+// strict twins in test/fake-autonomy.ts and the contract test hold these to the real replies. The
+// vocabulary (levels, signal classes, notification events) is the pure engine's own, so a level or
+// class hq adds without the app fails loudly as a `server` error instead of rendering as another.
+// `finding` and every `evidence` item are plain text hq stored capped: a screen renders them as text,
+// never as markup, a link or an image.
+
+const level = z.enum(LEVELS)
+const perClass = <T extends z.ZodType>(value: T) =>
+  z.object(Object.fromEntries(SIGNAL_CLASSES.map((c) => [c, value])) as Record<SignalClass, T>)
+const enforcement = z.enum(["enforced", "recorded"])
+
+export const policyConfigSchema = z.object({
+  autonomy: perClass(level),
+  tiers: z.object({
+    tier1: z.object({ paths: z.array(z.string()), checks: z.string() }),
+    tier2: z.object({
+      paths: z.array(z.string()),
+      journeys: z.array(z.object({ id: z.string(), name: z.string(), paths: z.array(z.string()) })),
+      checks: z.string(),
+    }),
+    tier3: z.object({ checks: z.string() }),
+  }),
+  attempts: z.object({
+    perItem: z.number(),
+    perDay: z.number(),
+    turnLimit: z.number(),
+    timeoutMinutes: z.number(),
+  }),
+  headroomReservePercent: z.number(),
+  autoMerge: z.object({ maxDiffLines: z.number() }),
+  flags: z.object({
+    autoDispatch: z.boolean(),
+    autoMergeByPolicy: z.boolean(),
+    defaultAfterTimeout: z.boolean(),
+    defaultAfterMinutes: z.number(),
+  }),
+  notifications: z.object(
+    Object.fromEntries(
+      NOTIFICATION_EVENTS.map((e) => [e, z.enum(NOTIFICATION_CHANNELS)]),
+    ) as Record<NotificationEvent, z.ZodEnum<{ push: "push"; digest: "digest"; off: "off" }>>,
+  ),
+  sandboxTools: z.array(z.string()),
+})
+export type PolicyConfigView = z.infer<typeof policyConfigSchema>
+
+export const unlockRowSchema = z.object({
+  level: z.enum(["observe", "open_pr", "auto_merge_tier3", "auto_merge_tier2"]),
+  state: z.enum(["reached", "partial", "locked"]),
+  needs: z.string(),
+  missing: z.array(z.string()),
+  journeys: z.object({ covered: z.number(), total: z.number() }).nullable(),
+  blockedByDecision: z.boolean(),
+})
+export type UnlockView = z.infer<typeof unlockRowSchema>
+
+export const pauseStateSchema = z.object({
+  paused: z.boolean(),
+  since: iso.nullable(),
+  by: z.string().nullable(),
+  note: z.string().nullable(),
+})
+
+export const autonomyPolicySchema = z.object({
+  version: z.number().int(),
+  policy: policyConfigSchema,
+  updatedAt: iso.nullable(),
+  updatedBy: z.string().nullable(),
+  decisions: z.object({
+    levelCeiling: perClass(level),
+    autoDispatch: z.boolean(),
+    autoMerge: z.boolean(),
+    defaultAfterTimeout: z.boolean(),
+  }),
+  decisionsHash: z.string(),
+  neverAutoMerge: z.array(z.string()),
+  pause: pauseStateSchema,
+  autopilot: z.object({ on: z.boolean(), reason: z.string() }),
+  effective: perClass(
+    z.object({
+      level,
+      limitedBy: z.enum(["policy", "hard_ceiling", "founder_decision", "readiness"]).nullable(),
+    }),
+  ),
+  unlocks: z.array(unlockRowSchema).nullable(),
+  enforcement: z.object({
+    attemptsPerItem: enforcement,
+    attemptsPerDay: enforcement,
+    autonomy: enforcement,
+    turnLimit: enforcement,
+    timeoutMinutes: enforcement,
+    headroomReserve: enforcement,
+    notifications: enforcement,
+    sandboxTools: enforcement,
+  }),
+})
+export type AutonomyPolicyView = z.infer<typeof autonomyPolicySchema>
+
+/** One thing a policy does that the founders' decisions do not allow. */
+export const violationSchema = z.object({ path: z.string(), rule: z.string(), message: z.string() })
+export type ViolationView = z.infer<typeof violationSchema>
+export const validationReplySchema = z.object({
+  ok: z.boolean(),
+  violations: z.array(violationSchema),
+})
+
+// `before` is missing when the leaf did not exist before (a repair over an unreadable stored policy
+// diffs against what is stored, which has none of the keys): JSON drops an undefined, so the key may
+// be absent and is still a change. (Found on the live screen: a required `before` read hq's 200 as a
+// server error after the repair had saved.)
+const policyChangeSchema = z.object({
+  path: z.string(),
+  before: z.unknown().optional(),
+  after: z.unknown().optional(),
+})
+export const savedPolicyReplySchema = z.object({
+  version: z.number().int(),
+  changes: z.array(policyChangeSchema),
+})
+export const policyChangeEntrySchema = z.object({
+  version: z.number().int(),
+  at: iso,
+  by: z.string(),
+  note: z.string().nullable(),
+  changes: z.array(policyChangeSchema),
+})
+export type PolicyChangeView = z.infer<typeof policyChangeEntrySchema>
+export const policyChangesPageSchema = z.object({
+  changes: z.array(policyChangeEntrySchema),
+  nextCursor: z.string().nullable(),
+})
+
+export const auditEventSchema = z.object({
+  seq: z.number().int(),
+  at: iso,
+  kind: z.string(),
+  actorType: z.enum(["founder", "agent", "system", "policy"]),
+  actorId: z.string(),
+  subject: z.string().nullable(),
+  reason: z.string().nullable(),
+  message: z.string().nullable(),
+  detail: z.record(z.string(), z.unknown()).nullable(),
+})
+export type AuditEventView = z.infer<typeof auditEventSchema>
+export const auditPageSchema = z.object({
+  events: z.array(auditEventSchema),
+  nextCursor: z.string().nullable(),
+})
+
+export const pauseReplySchema = z.object({
+  paused: z.literal(true),
+  since: iso,
+  by: z.string(),
+  changed: z.boolean(),
+})
+export const resumeReplySchema = z.object({ paused: z.literal(false), changed: z.boolean() })
+
+export const mergeVerdictSchema = z.object({
+  itemId: z.string(),
+  displayId: z.string(),
+  signalClass: z.string(),
+  requires: z.enum(["founder", "policy"]),
+  tier: z.enum(["tier1", "tier2", "tier3"]),
+  reasons: z.array(z.string()),
+  pathsKnown: z.boolean(),
+  autoMergeEnabled: z.boolean(),
+  policyMerged: z.object({ policyVersion: z.number().int(), at: iso }).nullable(),
+})
+export type MergeVerdictView = z.infer<typeof mergeVerdictSchema>
+
+const probeStatus = z.enum(["pass", "partial", "missing", "unknown"])
+const readinessCheckSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  detail: z.string(),
+  // Plain text, capped by hq, never markup: render it as text.
+  finding: z.string().nullable(),
+  status: probeStatus,
+  source: z.enum(["probe", "attested", "none"]),
+  evidence: z.array(z.string()),
+  probedAt: iso.nullable(),
+  attestedBy: z.string().nullable(),
+  expiresAt: iso.nullable(),
+  probeKind: z.string().nullable(),
+  attestable: z.boolean(),
+})
+export type ReadinessCheckView = z.infer<typeof readinessCheckSchema>
+const repoReadinessSchema = z.object({
+  repo: z.string(),
+  probedAt: iso.nullable(),
+  passing: z.number().int(),
+  total: z.literal(10),
+  groups: z.array(
+    z.object({
+      id: z.enum(["reproduce", "detect", "verify", "undo"]),
+      name: z.string(),
+      why: z.string(),
+      checks: z.array(readinessCheckSchema),
+    }),
+  ),
+  unlocks: z.array(unlockRowSchema),
+  setups: z.array(
+    z.object({
+      checkId: z.string(),
+      journeyId: z.string().nullable(),
+      title: z.string(),
+      open: z.object({ itemId: z.string(), displayId: z.string() }).nullable(),
+    }),
+  ),
+  probeRequestedAt: iso.nullable(),
+})
+export type RepoReadinessView = z.infer<typeof repoReadinessSchema>
+export const readinessSchema = z.object({ repos: z.array(repoReadinessSchema) })
+export type ReadinessView = z.infer<typeof readinessSchema>
+
+export const attestedReplySchema = z.object({ expiresAt: iso })
+export const probeRequestedReplySchema = z.object({ requestedAt: iso })
+export const setupReplySchema = z.object({
+  itemId: z.string(),
+  displayId: z.string(),
+  brief: z.string(),
+  started: z.boolean(),
+  dispatch: z.enum(["label", "claim"]),
+  message: z.string().nullable(),
+})
+export type SetupReply = z.infer<typeof setupReplySchema>

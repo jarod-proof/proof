@@ -317,4 +317,36 @@ describe("PullRequestPanel", () => {
     }
     await expectNoA11yViolations(view.container.innerHTML)
   })
+  describe("the gateNote slot (Phase 5)", () => {
+    it("renders nothing extra without it, and exactly the slot's node with it, for an open pull request", () => {
+      const without = setup()
+      expect(without.view.queryByText("GATE NOTE")).toBeNull()
+      without.view.unmount()
+      const { view } = setup({ gateNote: <p>GATE NOTE</p> })
+      expect(view.getByText("GATE NOTE")).toBeTruthy()
+    })
+
+    it("sits with the merge line, above the Approve control, so the founder reads it first", async () => {
+      const { view } = setup({ gateNote: <p>GATE NOTE</p> })
+      const note = view.getByText("GATE NOTE")
+      const approve = view.getByRole("button", { name: "Approve merge" })
+      expect(note.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    })
+
+    it("is not shown for a merged or a closed pull request (the note would describe a merge that is over)", () => {
+      for (const state of ["merged", "closed"] as const) {
+        const { view } = setup({ pr: pr({ state }), gateNote: <p>GATE NOTE</p> })
+        expect(view.queryByText("GATE NOTE")).toBeNull()
+        view.unmount()
+      }
+    })
+
+    it("does not change Approve: still one confirmation, one call", async () => {
+      const { view, onApproveMerge, user } = setup({ gateNote: <p>GATE NOTE</p> })
+      await user.click(view.getByRole("button", { name: "Approve merge" }))
+      expect(onApproveMerge).not.toHaveBeenCalled()
+      await user.click(view.getByRole("button", { name: "Confirm" }))
+      expect(onApproveMerge).toHaveBeenCalledTimes(1)
+    })
+  })
 })

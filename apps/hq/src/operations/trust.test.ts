@@ -1,9 +1,23 @@
 import { type Caller, invoke } from "@proof/api"
 import { PERSON_ONLY_ACTIONS } from "@proof/auth"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { inArray, max } from "drizzle-orm"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { mayUseHq } from "../data/founders"
 import { createHqHarness, type TestPerson } from "../app.test.helpers"
+import {
+  attempts,
+  autonomyPolicies,
+  mergeApprovals,
+  policyAudit,
+  readinessAttestations,
+  readinessProbeRequests,
+  readinessResults,
+  readinessSetups,
+  workItems,
+} from "../db/schema"
 import { createHqOperations } from "./index"
 
 // The trust rule, from the outside (REST, as a person or a key) and at the handler (a caller the
@@ -285,6 +299,387 @@ describe("the trust rule (real Postgres via PGlite)", () => {
     })
   })
 
+  describe("the autonomy policy operations", () => {
+    // The agent's key scope as mint-agent-key.ts mints it (the literal work-founder.test.ts pins).
+    const AGENT_SCOPE = {
+      hq_entry: ["read"],
+      hq_proposal: ["read", "create"],
+      hq_run: ["read", "create", "update"],
+      hq_spend: ["read", "record", "request"],
+    }
+    const READS = [
+      "get_autonomy_policy",
+      "validate_autonomy_policy",
+      "list_policy_changes",
+      "list_policy_audit",
+    ]
+    const save = {
+      baseVersion: 0,
+      policy: { dailyCapUsd: 100 }, // a body that is refused if it ever reaches the policy store
+    }
+    const counts = async () => ({
+      versions: (await hq.db.select().from(autonomyPolicies)).length,
+      audit: (await hq.db.select().from(policyAudit)).length,
+    })
+
+    it("front door alone: the agent's key, plain or minted with hq_proposal:decide, is stripped (Missing permission)", async () => {
+      const before = await counts()
+      const plain = await key(founder, AGENT_SCOPE)
+      const minted = await key(founder, {
+        ...AGENT_SCOPE,
+        hq_proposal: ["read", "create", "decide"],
+      })
+      for (const as of [plain, minted]) {
+        const res = await hq.call(as, "POST", "/v1/autonomy/policy", save)
+        expect(res.status).toBe(403)
+        expect(res.body.error.message).toBe("Missing permission: hq_proposal:decide")
+      }
+      expect(await counts()).toEqual(before)
+    })
+
+    it("handler alone: a key, an OAuth caller and a signed-in non-founder are refused with every grant held", async () => {
+      const before = await counts()
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const op = ops.find((o) => o.name === "update_autonomy_policy")
+      if (!op) throw new Error("update_autonomy_policy")
+      const grants = [{ hq_proposal: ["decide", "read", "create"], hq_run: ["read", "update"] }]
+      const callers: Caller[] = [
+        {
+          organizationId: founder.orgId,
+          actor: { type: "apiKey", keyId: "k" },
+          grants,
+          via: "api-key",
+        },
+        {
+          organizationId: founder.orgId,
+          actor: { type: "user", userId: founder.userId },
+          grants,
+          via: "oauth",
+        },
+        {
+          organizationId: stranger.orgId,
+          actor: { type: "user", userId: stranger.userId },
+          grants,
+          via: "session",
+        },
+      ]
+      for (const caller of callers) {
+        // a founder check that came after the policy check would say BAD_REQUEST here
+        await expect(invoke(op, save, { caller }), caller.via).rejects.toMatchObject({
+          code: "FORBIDDEN",
+        })
+      }
+      expect(await counts()).toEqual(before)
+    })
+
+    it("a non-founder's session and a founder's write from a foreign Origin are 403", async () => {
+      const before = await counts()
+      expect(
+        (await hq.call({ cookie: stranger.cookie }, "POST", "/v1/autonomy/policy", save)).status,
+      ).toBe(403)
+      const res = await hq.app.request("http://localhost:3100/v1/autonomy/policy", {
+        method: "POST",
+        headers: {
+          cookie: founder.cookie,
+          origin: "https://evil.example",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(save),
+      })
+      expect(res.status).toBe(403)
+      expect(await counts()).toEqual(before)
+    })
+
+    it("the reads need no person-only action and the agent's key reads them", async () => {
+      const ops = createHqOperations({ db: hq.db, now: hq.now }).filter((o) =>
+        READS.includes(o.name),
+      )
+      expect(ops.map((o) => o.name).sort()).toEqual([...READS].sort())
+      const personOnly: Record<string, readonly string[]> = PERSON_ONLY_ACTIONS
+      for (const op of ops) {
+        for (const [resource, actions] of Object.entries(op.permissions)) {
+          for (const action of actions as string[]) {
+            expect(personOnly[resource] ?? [], `${op.name} ${resource}:${action}`).not.toContain(
+              action,
+            )
+          }
+        }
+      }
+      const agent = await key(founder, AGENT_SCOPE)
+      for (const path of [
+        "/v1/autonomy/policy",
+        "/v1/autonomy/policy/changes",
+        "/v1/autonomy/audit",
+      ]) {
+        expect((await hq.call(agent, "GET", path)).status, path).toBe(200)
+      }
+      expect(
+        (await hq.call(agent, "POST", "/v1/autonomy/policy/validation", { policy: null })).status,
+      ).toBe(200)
+    })
+  })
+
+  describe("the kill switch (pause_agents and resume_agents)", () => {
+    const AGENT_SCOPE = {
+      hq_entry: ["read"],
+      hq_proposal: ["read", "create"],
+      hq_run: ["read", "create", "update"],
+      hq_spend: ["read", "record", "request"],
+    }
+    const WRITES = [
+      ["pause_agents", "/v1/autonomy/pause"],
+      ["resume_agents", "/v1/autonomy/resume"],
+    ] as const
+    const BASE = "http://localhost:3100"
+    const pauseRows = () =>
+      hq.db
+        .select()
+        .from(policyAudit)
+        .where(inArray(policyAudit.kind, ["paused", "resumed"]))
+    const send = (as: Parameters<typeof hq.call>[0], path: string, body: unknown = {}) =>
+      hq.call(as, "POST", path, body)
+    const getJson = async (as: Parameters<typeof hq.call>[0], path: string) =>
+      (await hq.call(as, "GET", path)).body as unknown as Record<string, unknown>
+
+    it("both operations ask for exactly the person-only action, and nothing an agent's scope holds", () => {
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const personOnly: Record<string, readonly string[]> = PERSON_ONLY_ACTIONS
+      expect(personOnly.hq_proposal).toContain("decide")
+      for (const [name] of WRITES) {
+        const op = ops.find((o) => o.name === name)
+        expect(op?.permissions, name).toEqual({ hq_proposal: ["decide"] })
+        expect(op?.hints, name).toMatchObject({ readOnly: false })
+        expect(op?.description, name).toMatch(/founder/i)
+        // the agent's scope reaches neither
+        for (const [resource, actions] of Object.entries(op?.permissions ?? {})) {
+          for (const action of actions as string[]) {
+            expect(
+              (AGENT_SCOPE as Record<string, string[]>)[resource] ?? [],
+              `${name} ${resource}:${action}`,
+            ).not.toContain(action)
+          }
+        }
+      }
+    })
+
+    it("front door alone: the agent's key, plain or minted with hq_proposal:decide, is stripped (Missing permission)", async () => {
+      const before = (await pauseRows()).length
+      const plain = await key(founder, AGENT_SCOPE)
+      const minted = await key(founder, {
+        ...AGENT_SCOPE,
+        hq_proposal: ["read", "create", "decide"],
+      })
+      const writer = await key(founder, { hq_run: ["read", "update", "create"] })
+      for (const [name, path] of WRITES) {
+        for (const as of [plain, minted, writer]) {
+          const res = await send(as, path, { note: "x" })
+          expect(res.status, name).toBe(403)
+          expect(res.body.error.message, name).toBe("Missing permission: hq_proposal:decide")
+        }
+      }
+      expect((await pauseRows()).length).toBe(before)
+    })
+
+    it("handler alone: a key, an OAuth caller and a signed-in non-founder are FORBIDDEN with every grant held, each by the handler's own message", async () => {
+      const before = (await pauseRows()).length
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const grants = [{ hq_proposal: ["decide", "read", "create"], hq_run: ["read", "update"] }]
+      const callers: [Caller, RegExp][] = [
+        [
+          {
+            organizationId: founder.orgId,
+            actor: { type: "apiKey", keyId: "k" },
+            grants,
+            via: "api-key",
+          },
+          /^Only a signed-in founder can do this/,
+        ],
+        [
+          {
+            organizationId: founder.orgId,
+            actor: { type: "user", userId: founder.userId },
+            grants,
+            via: "oauth",
+          },
+          /^Only a signed-in founder can do this/,
+        ],
+        [
+          {
+            organizationId: stranger.orgId,
+            actor: { type: "user", userId: stranger.userId },
+            grants,
+            via: "session",
+          },
+          /^Only a founder can do this/,
+        ],
+      ]
+      for (const [name] of WRITES) {
+        const op = ops.find((o) => o.name === name)
+        if (!op) throw new Error(name)
+        for (const [caller, message] of callers) {
+          await expect(invoke(op, {}, { caller }), `${name} ${caller.via}`).rejects.toMatchObject({
+            code: "FORBIDDEN",
+            message: expect.stringMatching(message),
+          })
+        }
+      }
+      expect((await pauseRows()).length).toBe(before)
+    })
+
+    it("a non-founder's session and a founder's write from a foreign Origin are 403", async () => {
+      const before = (await pauseRows()).length
+      for (const [, path] of WRITES) {
+        expect((await send({ cookie: stranger.cookie }, path)).status, path).toBe(403)
+        expect((await send({ cookie: imposter.cookie }, path)).status, path).toBe(403)
+        const res = await hq.app.request(`${BASE}${path}`, {
+          method: "POST",
+          headers: {
+            cookie: founder.cookie,
+            origin: "https://evil.example",
+            "content-type": "application/json",
+          },
+          body: "{}",
+        })
+        expect(res.status, path).toBe(403)
+      }
+      expect((await pauseRows()).length).toBe(before)
+    })
+
+    it("a founder session with a trusted Origin gets 200: pause, pause again, resume, resume again", async () => {
+      const as = { cookie: founder.cookie }
+      await send(as, "/v1/autonomy/resume")
+      const start = (await pauseRows()).length
+      const paused = await send(as, "/v1/autonomy/pause", { note: "stand down" })
+      expect(paused.status).toBe(200)
+      expect(paused.body).toEqual({
+        paused: true,
+        since: hq.now().toISOString(),
+        by: founder.userId,
+        changed: true,
+      })
+      const again = await send(as, "/v1/autonomy/pause", { note: "again" })
+      expect(again.body).toEqual({ ...paused.body, changed: false })
+      expect((await pauseRows()).length).toBe(start + 1)
+      const resumed = await send(as, "/v1/autonomy/resume")
+      expect(resumed.body).toEqual({ paused: false, changed: true })
+      expect((await send(as, "/v1/autonomy/resume")).body).toEqual({
+        paused: false,
+        changed: false,
+      })
+      expect((await pauseRows()).length).toBe(start + 2)
+    })
+
+    it("the saved actor is the founder's id whatever the body says, and the input is only a note of at most 500 characters", async () => {
+      const startSeq =
+        (await hq.db.select({ s: max(policyAudit.seq) }).from(policyAudit))[0]?.s ?? 0
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      for (const [name, path] of WRITES) {
+        const op = ops.find((o) => o.name === name)
+        if (!op) throw new Error(name)
+        expect(Object.keys((op.input as unknown as { shape: object }).shape), name).toEqual([
+          "note",
+        ])
+        const res = await send({ cookie: founder.cookie }, path, {
+          founderId: "someone-else",
+          actor: { type: "system", id: "system:tuning" },
+          paused: false,
+        })
+        expect(res.status, name).toBe(200)
+      }
+      const written = (await pauseRows()).filter((r) => r.seq > startSeq)
+      expect(written.length).toBeGreaterThan(0)
+      for (const row of written) {
+        expect(row.actorType).toBe("founder")
+        expect(row.actorId).toBe(founder.userId)
+      }
+      expect(
+        (await send({ cookie: founder.cookie }, "/v1/autonomy/pause", { note: "x".repeat(501) }))
+          .status,
+      ).toBe(400)
+      expect(
+        (await send({ cookie: founder.cookie }, "/v1/autonomy/resume", { note: "x".repeat(501) }))
+          .status,
+      ).toBe(400)
+      await send({ cookie: founder.cookie }, "/v1/autonomy/resume")
+    })
+
+    it("get_autonomy_policy.pause and get_factory_status.autonomy.paused follow it, for a founder and for the agent's key", async () => {
+      const as = { cookie: founder.cookie }
+      const agent = await key(founder, AGENT_SCOPE)
+      await send(as, "/v1/autonomy/resume")
+      for (const reader of [as, agent]) {
+        const idle = await getJson(reader, "/v1/autonomy/policy")
+        expect(idle.pause).toEqual({ paused: false, since: null, by: null, note: null })
+        const status = await getJson(reader, "/v1/factory/status")
+        expect(status.autonomy).toEqual({ paused: false })
+      }
+      await send(as, "/v1/autonomy/pause", { note: "hold" })
+      for (const reader of [as, agent]) {
+        const held = await getJson(reader, "/v1/autonomy/policy")
+        expect(held.pause).toEqual({
+          paused: true,
+          since: hq.now().toISOString(),
+          by: founder.userId,
+          note: "hold",
+        })
+        expect(held.autopilot).toMatchObject({ on: false })
+        const status = await getJson(reader, "/v1/factory/status")
+        expect(status.autonomy).toEqual({ paused: true })
+      }
+      await send(as, "/v1/autonomy/resume")
+    })
+
+    it("both are in OpenAPI, llms.txt and MCP tools/list for a founder, and a key never sees them; calling one by name is refused", async () => {
+      const doc = (await (await hq.app.request(`${BASE}/openapi.json`)).json()) as {
+        paths: Record<string, Record<string, unknown>>
+      }
+      for (const [, path] of WRITES) expect(doc.paths[path]?.post, path).toBeDefined()
+      const llms = await (await hq.app.request(`${BASE}/llms.txt`)).text()
+      const connect = async (credentials: { cookie: string } | { key: string }) => {
+        const client = new Client({ name: "test", version: "1.0.0" })
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
+            fetch: async (url, init) => {
+              const headers = new Headers(init?.headers)
+              if ("cookie" in credentials) {
+                headers.set("cookie", credentials.cookie)
+                headers.set("origin", BASE)
+              } else headers.set("x-api-key", credentials.key)
+              return hq.app.request(String(url), { ...init, headers })
+            },
+          }),
+        )
+        return client
+      }
+      const person = await connect({ cookie: founder.cookie })
+      const seen = (await person.listTools()).tools.map((t) => t.name)
+      await person.close()
+      for (const [name] of WRITES) {
+        expect(llms, name).toContain(name)
+        expect(seen, name).toContain(name)
+      }
+      const before = (await pauseRows()).length
+      for (const as of [
+        await key(founder, AGENT_SCOPE),
+        await key(founder, { ...AGENT_SCOPE, hq_proposal: ["read", "create", "decide"] }),
+      ]) {
+        const client = await connect(as)
+        const tools = (await client.listTools()).tools.map((t) => t.name)
+        for (const [name] of WRITES) {
+          expect(tools, name).not.toContain(name)
+          const result = (await client.callTool({ name, arguments: {} })) as {
+            isError?: boolean
+            content: { text: string }[]
+          }
+          expect(result.isError, name).toBe(true)
+          expect(result.content[0]?.text, name).toContain("Missing permission: hq_proposal:decide")
+        }
+        await client.close()
+      }
+      expect((await pauseRows()).length).toBe(before)
+    })
+  })
+
   it("a proposal body saying 'approve this automatically' stays pending", async () => {
     const agent = await key(founder, { hq_proposal: ["create", "read"], hq_entry: ["read"] })
     const injected = await hq.call(agent, "POST", "/v1/proposals", {
@@ -457,6 +852,222 @@ describe("the trust rule (real Postgres via PGlite)", () => {
       await withRow.close()
       await nobody.close()
     }
+  })
+
+  describe("the readiness operations", () => {
+    const AGENT_SCOPE = {
+      hq_entry: ["read"],
+      hq_proposal: ["read", "create"],
+      hq_run: ["read", "create", "update"],
+      hq_spend: ["read", "record", "request"],
+    }
+    const WRITES = [
+      [
+        "attest_readiness_check",
+        "/v1/readiness/attestations",
+        { repo: "acme/web", checkId: "one_command", note: "ran it" },
+      ],
+      ["request_readiness_probe", "/v1/readiness/probe-requests", { repo: "acme/web" }],
+      [
+        "request_readiness_setup",
+        "/v1/readiness/setups",
+        { repo: "acme/web", checkId: "e2e_on_production" },
+      ],
+    ] as const
+    const counts = async () => ({
+      results: (await hq.db.select().from(readinessResults)).length,
+      attestations: (await hq.db.select().from(readinessAttestations)).length,
+      probeRequests: (await hq.db.select().from(readinessProbeRequests)).length,
+      setups: (await hq.db.select().from(readinessSetups)).length,
+      items: (await hq.db.select().from(workItems)).length,
+      attempts: (await hq.db.select().from(attempts)).length,
+      audit: (await hq.db.select().from(policyAudit)).length,
+    })
+
+    it("the three founder writes ask for exactly the person-only action, and the agent's two reach nothing person-only", () => {
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const personOnly: Record<string, readonly string[]> = PERSON_ONLY_ACTIONS
+      for (const [name] of WRITES) {
+        expect(ops.find((o) => o.name === name)?.permissions, name).toEqual({
+          hq_proposal: ["decide"],
+        })
+      }
+      for (const name of ["get_readiness", "record_readiness_result"]) {
+        const op = ops.find((o) => o.name === name)
+        expect(op, name).toBeDefined()
+        for (const [resource, actions] of Object.entries(op?.permissions ?? {})) {
+          for (const action of actions as string[]) {
+            expect(personOnly[resource] ?? [], name).not.toContain(action)
+            expect((AGENT_SCOPE as Record<string, string[]>)[resource] ?? [], name).toContain(
+              action,
+            )
+          }
+        }
+      }
+    })
+
+    it("front door alone: the agent's key, plain or minted with hq_proposal:decide, is stripped (Missing permission), and nothing is written", async () => {
+      const before = await counts()
+      const plain = await key(founder, AGENT_SCOPE)
+      const minted = await key(founder, {
+        ...AGENT_SCOPE,
+        hq_proposal: ["read", "create", "decide"],
+      })
+      for (const [name, path, body] of WRITES) {
+        for (const as of [plain, minted]) {
+          const res = await hq.call(as, "POST", path, body)
+          expect(res.status, name).toBe(403)
+          expect(res.body.error.message, name).toBe("Missing permission: hq_proposal:decide")
+        }
+      }
+      expect(await counts()).toEqual(before)
+    })
+
+    it("handler alone: a key, an OAuth caller and a signed-in non-founder are refused with every grant held, ahead of any input check", async () => {
+      const before = await counts()
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const grants = [{ hq_proposal: ["decide", "read", "create"], hq_run: ["read", "update"] }]
+      const callers: Caller[] = [
+        {
+          organizationId: founder.orgId,
+          actor: { type: "apiKey", keyId: "k" },
+          grants,
+          via: "api-key",
+        },
+        {
+          organizationId: founder.orgId,
+          actor: { type: "user", userId: founder.userId },
+          grants,
+          via: "oauth",
+        },
+        {
+          organizationId: stranger.orgId,
+          actor: { type: "user", userId: stranger.userId },
+          grants,
+          via: "session",
+        },
+      ]
+      // a body the data layer would refuse as BAD_REQUEST, so a founder check that came later shows
+      const refusable: Record<string, object> = {
+        attest_readiness_check: { repo: "acme/nobody", checkId: "e2e_core_journeys", note: "x" },
+        request_readiness_probe: { repo: "acme/nobody" },
+        request_readiness_setup: { repo: "acme/nobody", checkId: "preview_deploys" },
+      }
+      for (const [name] of WRITES) {
+        const op = ops.find((o) => o.name === name)
+        if (!op) throw new Error(name)
+        for (const caller of callers) {
+          await expect(
+            invoke(op, refusable[name] ?? {}, { caller }),
+            `${name} ${caller.via}`,
+          ).rejects.toMatchObject({
+            code: "FORBIDDEN",
+          })
+        }
+      }
+      expect(await counts()).toEqual(before)
+    })
+
+    it("a non-founder's session and a founder's write from a foreign Origin are 403, and the agent's key records a result", async () => {
+      const before = await counts()
+      for (const [name, path, body] of WRITES) {
+        expect((await hq.call({ cookie: stranger.cookie }, "POST", path, body)).status, name).toBe(
+          403,
+        )
+        const res = await hq.app.request(`http://localhost:3100${path}`, {
+          method: "POST",
+          headers: {
+            cookie: founder.cookie,
+            origin: "https://evil.example",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        })
+        expect(res.status, name).toBe(403)
+      }
+      expect(await counts()).toEqual(before)
+      // the one write the agent's key may make: a recorded fact (an unknown repo is refused, 400,
+      // which shows the key got through the front door)
+      const agent = await key(founder, AGENT_SCOPE)
+      expect(
+        (
+          await hq.call(agent, "POST", "/v1/readiness/results", {
+            repo: "acme/nobody",
+            results: [{ checkId: "one_command", status: "pass", detail: "d", evidence: [] }],
+          })
+        ).status,
+      ).toBe(400)
+      expect((await hq.call(agent, "GET", "/v1/readiness")).status).toBe(200)
+    })
+  })
+
+  describe("the enforcement operations (check_attempt_start, get_merge_verdict)", () => {
+    const AGENT_SCOPE = {
+      hq_entry: ["read"],
+      hq_proposal: ["read", "create"],
+      hq_run: ["read", "create", "update"],
+      hq_spend: ["read", "record", "request"],
+    }
+    const NAMES = ["check_attempt_start", "get_merge_verdict"]
+
+    it("neither asks for a person-only action or for anything outside the agent's scope: the key is not re-minted or widened", () => {
+      const ops = createHqOperations({ db: hq.db, now: hq.now })
+      const personOnly: Record<string, readonly string[]> = PERSON_ONLY_ACTIONS
+      for (const name of NAMES) {
+        const op = ops.find((o) => o.name === name)
+        expect(op, name).toBeDefined()
+        for (const [resource, actions] of Object.entries(op?.permissions ?? {})) {
+          for (const action of actions as string[]) {
+            expect(personOnly[resource] ?? [], `${name} ${resource}:${action}`).not.toContain(
+              action,
+            )
+            expect(
+              (AGENT_SCOPE as Record<string, string[]>)[resource] ?? [],
+              `${name} ${resource}:${action}`,
+            ).toContain(action)
+          }
+        }
+      }
+    })
+
+    it("the agent's key (and a key minted with decide, which the front door strips) can call both; a read-only key can read the verdict but not ask for a start", async () => {
+      const agent = await key(founder, AGENT_SCOPE)
+      const minted = await key(founder, {
+        ...AGENT_SCOPE,
+        hq_proposal: ["read", "create", "decide"],
+      })
+      const readOnly = await key(founder, { hq_run: ["read"] })
+      for (const as of [agent, minted]) {
+        expect((await hq.call(as, "POST", "/v1/autonomy/attempt-checks", {})).status).toBe(200)
+        expect((await hq.call(as, "GET", "/v1/work-items/FAC-999999/merge-verdict")).status).toBe(
+          404,
+        )
+      }
+      expect((await hq.call(readOnly, "POST", "/v1/autonomy/attempt-checks", {})).status).toBe(403)
+      expect(
+        (await hq.call(readOnly, "GET", "/v1/work-items/FAC-999999/merge-verdict")).status,
+      ).toBe(404)
+    })
+
+    it("asking never starts or approves anything: a check and a verdict leave no attempt, approval or pause row", async () => {
+      const agent = await key(founder, AGENT_SCOPE)
+      const count = async () => ({
+        attempts: (await hq.db.select().from(attempts)).length,
+        approvals: (await hq.db.select().from(mergeApprovals)).length,
+        pauseRows: (
+          await hq.db
+            .select()
+            .from(policyAudit)
+            .where(inArray(policyAudit.kind, ["paused", "resumed", "merge_gate"]))
+        ).length,
+        versions: (await hq.db.select().from(autonomyPolicies)).length,
+      })
+      const before = await count()
+      await hq.call(agent, "POST", "/v1/autonomy/attempt-checks", {})
+      await hq.call(agent, "POST", "/v1/autonomy/attempt-checks", { itemRef: "FAC-999999" })
+      await hq.call(agent, "GET", "/v1/work-items/FAC-999999/merge-verdict")
+      expect(await count()).toEqual(before)
+    })
   })
 
   /** An entry at version 1, put there by the founder's approval. */

@@ -5,7 +5,7 @@ import { founderApproval } from "../lib/github/founder-response.js"
 import { stationOutput } from "../lib/stations/result.js"
 import { IMPLEMENTER_OUTPUT_SCHEMA } from "../lib/stations/schemas.js"
 import {
-  ATTEMPT_LIMIT_MESSAGE,
+  attendedOf,
   beginStation,
   endStation,
   failStation,
@@ -42,24 +42,17 @@ export default defineWorkflowTool({
   async execute({ message }, ctx) {
     "use workflow"
     // Recording is three steps and pure functions of `lib/work/attempts.ts`; the body calls nothing else.
-    // beginStation sits OUTSIDE the try that records a failure: its attempt-limit FatalError must
-    // reach the orchestrator as it is, never be recorded as this station failing. That error is
-    // told by its exact message (a constant); anything else beginStation throws means "not
-    // recorded", and the station runs.
-    let record: Awaited<ReturnType<typeof beginStation>>
-    try {
-      record = await beginStation({
-        callId: ctx.callId,
-        sessionId: ctx.session.id,
-        station: "implementer",
-        subject: subjectOf(ctx.session.auth.current),
-      })
-    } catch (error) {
-      if (error instanceof Error && error.message === ATTEMPT_LIMIT_MESSAGE) {
-        throw error
-      }
-      record = null
-    }
+    // beginStation is where the policy is asked, and it is not wrapped: whatever it throws (the
+    // attempt-limit FatalError, a PolicyRefusal, the platform's own `Step "..." failed after 3
+    // retries` FatalError) reaches the orchestrator as it is and no station runs, and nothing is
+    // given to failStation. Only a null RETURN means "not recorded", and the station runs.
+    const record = await beginStation({
+      callId: ctx.callId,
+      sessionId: ctx.session.id,
+      station: "implementer",
+      subject: subjectOf(ctx.session.auth.current),
+      attended: attendedOf(ctx.session.auth.current),
+    })
     let output: unknown
     try {
       const response = await ctx.agent("implementer").send(message, {

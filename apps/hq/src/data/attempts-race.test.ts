@@ -1,11 +1,13 @@
 import { createDb } from "@proof/db"
 import { AppError } from "@proof/errors"
 import { eq } from "drizzle-orm"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { attempts, contractItems, workItemEvents, workItems } from "../db/schema"
 import type { AttemptKind } from "../work/machine"
 import { claimAttempt, requestAttempt, startAttempt } from "./attempts"
+import { resumeAgents } from "./pause"
+import { emptyUtcDay, RACE_LOCK_TIMEOUT_MS, takeRaceFileLock } from "./race-lock.test.helpers"
 import { seedItem } from "./work.test.helpers"
 
 // Two claims of one requested attempt must have one winner, and two starts with one externalRef
@@ -38,11 +40,25 @@ describe.skipIf(!REAL)(
     const [admin] = clients as [ReturnType<typeof createDb>]
     const run = crypto.randomUUID().slice(0, 8)
     const repo = `race-${run}/web`
-    const now = new Date("2026-11-17T12:00:00Z")
+    // Each round has its own UTC day: the doors charge a day's attempts (40) when they create a row, the
+    // rows stay in this throwaway database, and the file starts well over 40 in a run. The days are
+    // random ones in the years 2300 to 2400 (attempts-day-race uses 2200 to 2300), so no other run's or
+    // file's rows are in them.
+    let now = new Date("2026-11-17T12:00:00Z")
+    const newDay = async () => {
+      now = await emptyUtcDay(admin, 2300)
+    }
     const agent = { type: "agent", id: `race-${run}` } as const
     const client = (i: number) => clients[i % CLIENTS] as typeof admin
 
+    // Taken for the whole file: another race file that pauses the agents must not overlap it.
+    let releaseRaceLock: () => Promise<void> = async () => {}
+    beforeAll(async () => {
+      releaseRaceLock = await takeRaceFileLock(admin.$client)
+      await resumeAgents(admin, { founderId: `race-${run}`, now: new Date() })
+    }, RACE_LOCK_TIMEOUT_MS)
     afterAll(async () => {
+      await releaseRaceLock()
       await Promise.all(clients.map((c) => c.$client.end()))
     })
 
@@ -85,6 +101,7 @@ describe.skipIf(!REAL)(
       withContract: boolean,
       round: number,
     ) => {
+      await newDay()
       const item = await newItem(state, withContract)
       const requested = await request(item.id, kind)
       const results = await Promise.all(
@@ -166,6 +183,7 @@ describe.skipIf(!REAL)(
 
     it("two concurrent starts with one externalRef make one attempt", async () => {
       for (let round = 0; round < ROUNDS; round++) {
+        await newDay()
         const item = await newItem("triage")
         const results = await Promise.all(
           Array.from({ length: CLIENTS }, (_, i) =>
@@ -192,6 +210,7 @@ describe.skipIf(!REAL)(
 
     it("simultaneous starts with different externalRefs have one winner", async () => {
       for (let round = 0; round < ROUNDS; round++) {
+        await newDay()
         const item = await newItem("triage")
         const results = await Promise.all(
           Array.from({ length: CLIENTS }, (_, i) =>
@@ -208,7 +227,7 @@ describe.skipIf(!REAL)(
         )
         expect(
           results.filter((r) => r.ok),
-          `round ${round}`,
+          `round ${round}: ${JSON.stringify(results.map((r) => (r.ok ? "ok" : String(r.error))))}`,
         ).toHaveLength(1)
         for (const r of results) {
           if (!r.ok) expect((r.error as AppError).code).toBe("CONFLICT")

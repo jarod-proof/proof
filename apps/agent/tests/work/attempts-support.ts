@@ -153,6 +153,7 @@ export const callOf = (
   sessionId: "wrun_session1",
   callId: "call-1",
   subject,
+  attended: false,
   ...over,
 })
 

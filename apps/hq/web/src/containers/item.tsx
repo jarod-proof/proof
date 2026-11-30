@@ -4,6 +4,7 @@ import { useState } from "react"
 
 import { HqError } from "../api/errors"
 import { hqKeys } from "../api/query-keys"
+import { MergeGateNote } from "../components/merge-gate-note"
 import { EmptyState, ErrorBlock, LoadingBlock } from "../components/states"
 import { signalLink } from "../lib/signal-link"
 import { useHq } from "../lib/use-hq"
@@ -55,6 +56,14 @@ export function Item({ itemRef }: { itemRef: string }) {
   const session = useQuery({ queryKey: hqKeys.session(), queryFn: () => client.session() })
 
   const data = item.data
+  // hq's merge verdict, read only while a pull request is open (a merged or closed one has no gate
+  // left to explain). It is a GET that evaluates and writes nothing; its failure never hides the page.
+  const gated = data?.pullRequest?.state === "open"
+  const verdict = useQuery({
+    queryKey: hqKeys.mergeVerdict(data?.id ?? itemRef),
+    queryFn: () => client.getMergeVerdict(data?.id ?? itemRef),
+    enabled: gated,
+  })
   if (data === undefined) {
     if (item.isError) {
       const error =
@@ -154,6 +163,15 @@ export function Item({ itemRef }: { itemRef: string }) {
       dispatch={board.isPending ? "loading" : (board.data?.dispatch ?? null)}
       issueUrl={link?.kind === "issue" ? link.href : null}
       approvedBy={approvedBy}
+      gateNote={
+        !gated ? null : verdict.data ? (
+          <MergeGateNote verdict={verdict.data} />
+        ) : verdict.isError ? (
+          <p className="m-0 text-xs text-faint">
+            hq's merge gate is not reported: its verdict could not be read.
+          </p>
+        ) : null
+      }
     />
   )
 }

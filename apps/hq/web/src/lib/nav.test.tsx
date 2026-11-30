@@ -6,18 +6,37 @@ import { NavIcon } from "../components/nav-icon"
 import { NAV_ITEMS, NAV_KEYS } from "./nav"
 
 describe("nav", () => {
-  it("NAV_ITEMS holds Digest, Work, Approvals, Runner & policy in NAV_KEYS order, with unique keys and paths", () => {
+  it("NAV_ITEMS holds Digest, Work, Approvals, Readiness, Runner & policy in NAV_KEYS order, with unique keys and paths", () => {
     expect(NAV_ITEMS.map((item) => item.label)).toEqual([
       "Digest",
       "Work",
       "Approvals",
+      "Readiness",
       "Runner & policy",
     ])
-    expect(NAV_ITEMS.map((item) => item.to)).toEqual(["/digest", "/work", "/approvals", "/runner"])
+    expect(NAV_ITEMS.map((item) => item.to)).toEqual([
+      "/digest",
+      "/work",
+      "/approvals",
+      "/readiness",
+      "/runner",
+    ])
     const order = NAV_ITEMS.map((item) => NAV_KEYS.indexOf(item.key))
     expect(order).toEqual([...order].sort((a, b) => a - b))
     expect(new Set(NAV_ITEMS.map((item) => item.key)).size).toBe(NAV_ITEMS.length)
     expect(new Set(NAV_ITEMS.map((item) => item.to)).size).toBe(NAV_ITEMS.length)
+  })
+
+  it("Readiness sits between Approvals and Runner & policy, with its own key and icon and no badge", () => {
+    const keys = NAV_ITEMS.map((item) => item.key)
+    expect(keys.indexOf("readiness")).toBe(keys.indexOf("approvals") + 1)
+    expect(keys.indexOf("readiness")).toBe(keys.indexOf("runner") - 1)
+    expect(NAV_ITEMS.find((item) => item.key === "readiness")).toEqual({
+      key: "readiness",
+      label: "Readiness",
+      to: "/readiness",
+      icon: "readiness",
+    })
   })
 
   it("Work is the board entry: key and icon board, no badge of its own", () => {

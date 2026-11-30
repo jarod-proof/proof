@@ -1,12 +1,20 @@
-import { afterEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { hqAllowsStarts } from "./support/hq-wire.js"
 
 /**
  * Global constraint: no label or branch triggers another system. The agent's build starts from the
  * label `agent:build` and works on `agent/*` branches; box review is `factory:review` and
  * dependency updates are `deps/<group>-<year>-w<week>`. None of them may start a build.
  */
+beforeEach(() => {
+  // A dispatching hook asks hq first and fails closed; these tests are about which label or branch
+  // dispatches, so hq says yes.
+  hqAllowsStarts()
+})
+
 afterEach(() => {
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   vi.resetModules()
 })
 

@@ -794,4 +794,121 @@ describe("the Item detail screen", () => {
     const win = region(main, "Verification window")
     expect(within(win).getByText("window end")).toBeTruthy()
   })
+  describe("the merge gate note (Phase 5)", () => {
+    const VERDICT = (id: string, over = {}) => ({
+      itemId: id,
+      displayId: "FAC-6",
+      signalClass: "github_issue",
+      requires: "founder" as const,
+      tier: "tier1" as const,
+      reasons: ["auto-merge is not enabled by the founders"],
+      pathsKnown: true,
+      autoMergeEnabled: false,
+      policyMerged: null,
+      ...over,
+    })
+    const verdictReads = (hq: FakeHq) => hq.sent.filter((s) => s.path.endsWith("/merge-verdict"))
+
+    it("says hq's verdict in the pull request panel: a founder merges, its reasons, its tier, one read and no write", async () => {
+      const hq = createFakeHq()
+      const item = workItemFixture()
+      setItem(hq, item)
+      const app = await renderApp({ path: "/app/work/FAC-6", hq })
+      const main = await page(app)
+      const panel = region(main, /PR #106/)
+      expect(
+        await within(panel).findByText(
+          "A founder merges this: auto-merge is not enabled by the founders",
+        ),
+      ).toBeTruthy()
+      // FAC-6 changed src/checkout/cart.ts and its test, both known: hq's own engine says Tier 3
+      expect(within(panel).getByText(/Tier 3 · Everything else/)).toBeTruthy()
+      expect(within(panel).getByText("Founder decides.")).toBeTruthy()
+      expect(verdictReads(hq)).toHaveLength(1)
+      expect(verdictReads(hq)[0]?.method).toBe("GET")
+      expect(posts(hq)).toHaveLength(0)
+    })
+
+    it("shows the reasons of a stored verdict as text, a sentence and ids alike", async () => {
+      const hq = createFakeHq()
+      const item = workItemFixture()
+      setItem(hq, item)
+      hq.state.mergeVerdicts[item.id] = VERDICT(item.id, {
+        reasons: ["tier1", "ci_not_green", "<b>x</b> [l](http://x)"],
+      })
+      const app = await renderApp({ path: "/app/work/FAC-6", hq })
+      const main = await page(app)
+      const note = await within(region(main, /PR #106/)).findByText(/A founder merges this/)
+      expect(note.textContent).toBe(
+        "A founder merges this: tier1; ci_not_green; <b>x</b> [l](http://x)",
+      )
+      expect(note.querySelector("b, a")).toBeNull()
+    })
+
+    it("never promises an auto-merge, even when a verdict names policy: it says this app merges nothing", async () => {
+      const hq = createFakeHq()
+      const item = workItemFixture()
+      setItem(hq, item)
+      hq.state.mergeVerdicts[item.id] = VERDICT(item.id, {
+        requires: "policy",
+        tier: "tier3",
+        reasons: ["ci_green"],
+        autoMergeEnabled: true,
+      })
+      const app = await renderApp({ path: "/app/work/FAC-6", hq })
+      const main = await page(app)
+      const panel = region(main, /PR #106/)
+      expect(await within(panel).findByText(/This app merges nothing/)).toBeTruthy()
+      expect(panel.textContent).not.toMatch(/will (auto-)?merge|auto-merged|merged by policy/i)
+    })
+
+    it("reads no verdict for an item without a pull request, and none for a merged one", async () => {
+      const hq = createFakeHq()
+      setItem(hq, triageItemFixture())
+      const none = await renderApp({ path: "/app/work/FAC-1", hq })
+      await page(none)
+      expect(verdictReads(hq)).toHaveLength(0)
+      none.unmount()
+
+      const merged = createFakeHq()
+      const item = workItemFixture()
+      setItem(merged, {
+        ...item,
+        pullRequest: {
+          ...(item.pullRequest as NonNullable<typeof item.pullRequest>),
+          state: "merged",
+          mergedBy: "founder-login",
+        },
+      })
+      const app = await renderApp({ path: "/app/work/FAC-6", hq: merged })
+      await page(app)
+      expect(verdictReads(merged)).toHaveLength(0)
+      expect(app.queryByText(/A founder merges this/)).toBeNull()
+    })
+
+    it("a failed verdict read leaves the page whole and says the gate is not reported", async () => {
+      const hq = createFakeHq()
+      const item = workItemFixture()
+      setItem(hq, item)
+      const real = hq.fetch
+      hq.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        if (url.endsWith("/merge-verdict")) {
+          return Response.json(
+            { error: { code: "INTERNAL", message: "Internal error" } },
+            { status: 500 },
+          )
+        }
+        return real(input, init)
+      }) as typeof fetch
+      const app = await renderApp({ path: "/app/work/FAC-6", hq })
+      const main = await page(app)
+      expect(await within(region(main, /PR #106/)).findByText(/gate is not reported/i)).toBeTruthy()
+      // the founder can still read the panel and the Approve control
+      expect(
+        within(region(main, /PR #106/)).getByRole("button", { name: "Approve merge" }),
+      ).toBeTruthy()
+    })
+  })
 })

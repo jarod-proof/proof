@@ -130,12 +130,33 @@ export function createHqApp(opts: HqAppOptions) {
     return caller.via === "session" ? caller : withoutPersonOnly(caller)
   }
 
+  // A session cookie is sent by the browser with any request to this origin, so a write it
+  // authenticates must come from a trusted origin, as better-auth requires on /api/auth/*.
+  async function assertTrustedOrigin(req: Request) {
+    const origin = req.headers.get("origin")
+    if (origin && origin !== "null" && (await auth.$context).isTrustedOrigin(origin)) return
+    throw new AppError("FORBIDDEN", "A signed-in write must come from a trusted origin", {
+      hint: "Agents and scripts authenticate with an API key or OAuth access token.",
+    })
+  }
+
+  // MCP over a session cookie is the same door as REST over one, and wider: every request, a GET
+  // (the read stream) too, must come from a trusted origin. Only a POST or DELETE can write, but no
+  // browser client of /mcp exists, so a cookie GET with a foreign or no Origin is only ever cross-site.
+  // Judged from the headers alone, before the body is read. A key or an OAuth token is no ambient
+  // credential: no Origin rule.
+  const authenticateMcp = async (req: Request): Promise<Caller | null> => {
+    const caller = await authenticate(req)
+    if (caller?.via === "session") await assertTrustedOrigin(req)
+    return caller
+  }
+
   const mcp = createMcpHandler({
     name: info.title,
     version: HQ_VERSION,
     instructions: serverInstructions(info, operations, { skill: false }),
     operations,
-    authenticate,
+    authenticate: authenticateMcp,
     resourceMetadataUrl: `${baseURL}/.well-known/oauth-protected-resource/mcp`,
   })
   const resourceMetadata = protectedResourceMetadata({
@@ -220,16 +241,6 @@ export function createHqApp(opts: HqAppOptions) {
   })
 
   app.all("/mcp", (c) => mcp(c.req.raw, { requestId: c.get("requestId") }))
-
-  // A session cookie is sent by the browser with any request to this origin, so a write it
-  // authenticates must come from a trusted origin, as better-auth requires on /api/auth/*.
-  async function assertTrustedOrigin(req: Request) {
-    const origin = req.headers.get("origin")
-    if (origin && origin !== "null" && (await auth.$context).isTrustedOrigin(origin)) return
-    throw new AppError("FORBIDDEN", "A signed-in write must come from a trusted origin", {
-      hint: "Agents and scripts authenticate with an API key or OAuth access token.",
-    })
-  }
 
   // The admin pages (Hono JSX): proposals, an entry's history, spend. A founder's session only.
   app.route(

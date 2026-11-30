@@ -5,9 +5,8 @@ import { join } from "node:path"
 import { getTableName, sql } from "drizzle-orm"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { createTestDb } from "@proof/db/testing"
-
 import { createHqTestDb } from "../testing"
+import { catalogViolations, SEED_0005 } from "./catalog-oracle"
 import { HQ_MIGRATIONS_FOLDER } from "./migrations"
 import * as schema from "./schema"
 
@@ -158,209 +157,36 @@ function onlyAddsViolations(text: string): string[] {
   return found
 }
 
-// ---------------------------------------------------------------------------------------------
-// The catalog oracle. The text checks above re-implement a corner of Postgres's lexer, so they can
-// only ever be as complete as that copy. This asks Postgres itself: apply the earlier migrations to
-// a fresh database, record what exists (the catalog of schemas hq and public) and every row, apply
-// the two work migrations exactly as drizzle's migrator sends them (each `--> statement-breakpoint`
-// chunk, unmodified, here by the simple-query `exec` that also accepts several statements in one
-// chunk), and compare. Nothing that existed may differ; what is new must be the nine tables with
-// their constraints and indexes, one function and one trigger.
-// ---------------------------------------------------------------------------------------------
-
-interface CatalogRow {
-  /** `schema.table` the item belongs to, or empty when it belongs to none. */
-  t: string
-  d: string
-}
-type Catalog = Record<string, CatalogRow[]>
-type PgClient = Awaited<ReturnType<typeof createTestDb>>["db"]["$client"]
-
-const IN_SCHEMAS = "('hq', 'public')"
-const CATALOG_QUERIES: Record<string, string> = {
-  columns: `SELECT table_schema || '.' || table_name AS t,
-      column_name || ' #' || ordinal_position || ' ' || udt_name || ' null=' || is_nullable
-        || ' default=' || coalesce(column_default, '') || ' identity=' || coalesce(identity_generation, '')
-        || ' generated=' || coalesce(generation_expression, '') AS d
-    FROM information_schema.columns WHERE table_schema IN ${IN_SCHEMAS}`,
-  constraints: `SELECT n.nspname || '.' || r.relname AS t,
-      c.conname || ' ' || pg_get_constraintdef(c.oid) || ' validated=' || c.convalidated AS d
-    FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
-    WHERE n.nspname IN ${IN_SCHEMAS}`,
-  indexes: `SELECT schemaname || '.' || tablename AS t, indexname || ' ' || indexdef AS d
-    FROM pg_indexes WHERE schemaname IN ${IN_SCHEMAS}`,
-  triggers: `SELECT n.nspname || '.' || r.relname AS t,
-      tg.tgname || ' ' || pg_get_triggerdef(tg.oid) || ' enabled=' || tg.tgenabled::text AS d
-    FROM pg_trigger tg JOIN pg_class r ON r.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = r.relnamespace
-    WHERE NOT tg.tgisinternal AND n.nspname IN ${IN_SCHEMAS}`,
-  functions: `SELECT '' AS t, n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid)
-      || ') secdef=' || p.prosecdef || ' ' || p.prosrc AS d
-    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN ${IN_SCHEMAS}`,
-  inherits: `SELECT '' AS t, i.inhrelid::regclass::text || ' inherits ' || i.inhparent::regclass::text AS d
-    FROM pg_inherits i`,
-  classes: `SELECT n.nspname || '.' || c.relname AS t,
-      c.relkind::text || ' owner=' || pg_get_userbyid(c.relowner) || ' acl=' || coalesce(c.relacl::text, '')
-        || ' rls=' || c.relrowsecurity || ' options=' || coalesce(c.reloptions::text, '') AS d
-    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname IN ${IN_SCHEMAS}`,
-  policies: `SELECT schemaname || '.' || tablename AS t,
-      policyname || ' ' || coalesce(qual, '') || ' ' || coalesce(with_check, '') AS d
-    FROM pg_policies WHERE schemaname IN ${IN_SCHEMAS}`,
-  rules: `SELECT schemaname || '.' || tablename AS t, rulename || ' ' || definition AS d
-    FROM pg_rules WHERE schemaname IN ${IN_SCHEMAS}`,
-  types: `SELECT '' AS t, n.nspname || '.' || ty.typname || ' ' || ty.typtype::text AS d
-    FROM pg_type ty JOIN pg_namespace n ON n.oid = ty.typnamespace
-    WHERE n.nspname IN ${IN_SCHEMAS} AND ty.typtype IN ('e', 'd', 'r', 'm')`,
-}
-
-async function takeCatalog(client: PgClient): Promise<Catalog> {
-  const out: Catalog = {}
-  for (const [name, query] of Object.entries(CATALOG_QUERIES)) {
-    out[name] = (await client.query<CatalogRow>(query)).rows
-  }
-  return out
-}
-
-/** One row in each table of schema hq, so a migration that rewrites or empties one shows. */
-const SEED = `
-  INSERT INTO hq.entries (id, kind, slug, created_at) VALUES ('e1', 'fact', 'f', now());
-  INSERT INTO hq.entry_versions (id, entry_id, version, title, body, author_type, author_id, created_at)
-    VALUES ('v1', 'e1', 1, 't', '{"text":"x"}'::jsonb, 'person', 'u', now());
-  INSERT INTO hq.proposals (id, kind, slug, title, body, reason, status, proposed_by_type, proposed_by_id, created_at)
-    VALUES ('p1', 'fact', 'f', 't', '{"text":"x"}'::jsonb, 'r', 'pending', 'agent', 'k', now());
-  INSERT INTO hq.founders (user_id, slack_user_id, created_at) VALUES ('u1', 'S1', now());
-  INSERT INTO hq.slack_actions (key, outcome, slack_user_id, user_id, created_at) VALUES ('k1', 'grant', 'S1', 'u1', now());
-  INSERT INTO hq.runs (id, task, trigger, runner, started_at) VALUES ('r1', 't', 'x', 'eve', now());
-  INSERT INTO hq.spend (id, day, source, amount_usd, model, estimated, created_at) VALUES ('s1', '2030-01-01', 'eve', 1, 'm', false, now());
-  INSERT INTO hq.spend_grant_requests (id, amount_usd, reason, status, requested_by, created_at) VALUES ('g1', 1, 'r', 'pending', 'k', now());
-  INSERT INTO hq.spend_grants (id, day, amount_usd, granted_by, reason, created_at) VALUES ('sg1', '2030-01-01', 1, 'u1', 'r', now());
-  INSERT INTO hq.spend_holds (id, day, estimate_usd, created_at) VALUES ('h1', '2030-01-01', 1, now());
-`
-
-/** Every row of every table in schema hq, as JSON, in a stable order. */
-async function takeRows(client: PgClient): Promise<Record<string, string[]>> {
-  const tables = (
-    await client.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'hq' ORDER BY 1`,
-    )
-  ).rows.map((r) => r.table_name)
-  const out: Record<string, string[]> = {}
-  for (const table of tables) {
-    const rows = await client.query<{ j: string }>(
-      `SELECT to_jsonb(x)::text AS j FROM hq."${table}" x ORDER BY 1`,
-    )
-    out[table] = rows.rows.map((r) => r.j)
-  }
-  return out
-}
-
-/** Each chunk as drizzle's migrator sends it: the file split on the breakpoint, nothing stripped. */
-const chunksOf = (text: string): string[] => text.split("--> statement-breakpoint")
+// The catalog oracle (Postgres's own reading of "only added the work pipeline") is the shared
+// helper `catalog-oracle.ts`; this is its spec for the two work migrations.
+const workCatalog = (work: { pipeline: string; appendOnly: string }) =>
+  catalogViolations({
+    baseline: readJournal()
+      .entries.slice(0, BASELINE_ENTRIES)
+      .map((e) => e.tag),
+    seed: SEED_0005,
+    apply: [work.pipeline, work.appendOnly],
+    newTables: [...WORK_TABLES],
+    newSequences: ["hq.work_items_number_seq"],
+    newTriggers: [{ table: "work_item_events", name: "work_item_events_append_only" }],
+    newFunctions: ["work_item_events_append_only"],
+  })
 
 /**
- * Applies the journal's first BASELINE_ENTRIES migrations, seeds, then `work` (the two migration
- * texts), and returns every way the result differs from "only added the work pipeline". Empty when
- * it is exactly that. A migration the database cannot apply at all is a violation too.
+ * The two work entries, found by name and adjacency: a later phase's migrations follow them, so
+ * the journal's end is not where they are.
  */
-async function catalogViolations(work: {
-  pipeline: string
-  appendOnly: string
-}): Promise<string[]> {
-  const test = await createTestDb() // starter's migrations: the auth tables in `public`
-  const client = test.db.$client
-  const found: string[] = []
-  try {
-    const earlier = readJournal().entries.slice(0, BASELINE_ENTRIES)
-    for (const e of earlier) {
-      const text = readFileSync(join(HQ_MIGRATIONS_FOLDER, `${e.tag}.sql`), "utf8")
-      for (const chunk of chunksOf(text)) await client.exec(chunk)
-    }
-    await client.exec(SEED)
-    const rowsBefore = await takeRows(client)
-    for (const [table, rows] of Object.entries(rowsBefore)) {
-      if (rows.length === 0) throw new Error(`the seed left hq.${table} empty: extend SEED`)
-    }
-    const before = await takeCatalog(client)
-
-    try {
-      for (const text of [work.pipeline, work.appendOnly]) {
-        for (const chunk of chunksOf(text)) await client.exec(chunk)
-      }
-    } catch (error) {
-      return [`a work migration cannot be applied: ${String((error as Error).message)}`]
-    }
-    const after = await takeCatalog(client)
-    const rowsAfter = await takeRows(client)
-
-    const key = (r: CatalogRow) => `${r.t}\u0000${r.d}`
-    const NEW = new Set(WORK_TABLES.map((t) => `hq.${t}`))
-    const added: Catalog = {}
-    for (const category of Object.keys(CATALOG_QUERIES)) {
-      const had = new Set((before[category] ?? []).map(key))
-      const has = new Set((after[category] ?? []).map(key))
-      for (const r of before[category] ?? []) {
-        if (!has.has(key(r))) found.push(`${category}: changed or removed: ${r.t} ${r.d}`)
-      }
-      added[category] = (after[category] ?? []).filter((r) => !had.has(key(r)))
-    }
-    // Rows: nothing existing changed, and the new tables start empty.
-    for (const [table, rows] of Object.entries(rowsBefore)) {
-      if (JSON.stringify(rowsAfter[table]) !== JSON.stringify(rows))
-        found.push(`rows: hq.${table} changed`)
-    }
-    const newTablesWithRows = Object.keys(rowsAfter).filter(
-      (t) => !(t in rowsBefore) && (rowsAfter[t]?.length ?? 0) > 0,
-    )
-    if (newTablesWithRows.length > 0)
-      found.push(`rows: new tables hold rows: ${newTablesWithRows.join(", ")}`)
-
-    // What is new belongs to the nine tables, and only to them.
-    for (const category of ["columns", "constraints", "indexes"]) {
-      for (const r of added[category] ?? []) {
-        if (!NEW.has(r.t)) found.push(`${category}: added to an existing table: ${r.t} ${r.d}`)
-      }
-    }
-    const classTables = (added.classes ?? []).filter((r) => r.d.startsWith("r ")).map((r) => r.t)
-    if (new Set(classTables).size !== NEW.size || !classTables.every((t) => NEW.has(t))) {
-      found.push(`classes: the new tables are not exactly the nine: ${classTables.join(", ")}`)
-    }
-    const newIndexNames = new Set(
-      (added.indexes ?? []).map((r) => `${r.t.split(".")[0]}.${r.d.split(" ")[0]}`),
-    )
-    for (const r of added.classes ?? []) {
-      const kind = r.d[0]
-      const ok =
-        kind === "r" ||
-        (kind === "i" && newIndexNames.has(r.t)) ||
-        (kind === "S" && r.t === "hq.work_items_number_seq") ||
-        (kind === "i" && /^hq\.\w+_pkey$/.test(r.t))
-      if (!ok) found.push(`classes: unexpected new object: ${r.t} ${r.d}`)
-    }
-    for (const r of added.triggers ?? []) {
-      if (r.t !== "hq.work_item_events" || !r.d.startsWith("work_item_events_append_only ")) {
-        found.push(`triggers: unexpected: ${r.t} ${r.d}`)
-      }
-    }
-    if ((added.triggers ?? []).length !== 1) {
-      found.push(`triggers: expected one new trigger, found ${(added.triggers ?? []).length}`)
-    }
-    for (const r of added.functions ?? []) {
-      if (!r.d.startsWith("hq.work_item_events_append_only() "))
-        found.push(`functions: unexpected: ${r.d}`)
-    }
-    if ((added.functions ?? []).length !== 1) {
-      found.push(`functions: expected one new function, found ${(added.functions ?? []).length}`)
-    }
-    for (const category of ["inherits", "policies", "rules", "types"]) {
-      for (const r of added[category] ?? []) found.push(`${category}: unexpected: ${r.t} ${r.d}`)
-    }
-    return found
-  } finally {
-    await test.close()
-  }
+function workEntries(
+  entries: JournalEntry[],
+): [JournalEntry | undefined, JournalEntry | undefined] {
+  const i = entries.findIndex((e) => /^\d{4}_work_pipeline$/.test(e.tag))
+  expect(i, "the journal has a <A>_work_pipeline entry").toBeGreaterThanOrEqual(0)
+  expect(entries[i + 1]?.tag, "and its next entry").toMatch(/^\d{4}_work_events_append_only$/)
+  return [entries[i], entries[i + 1]]
 }
 
 const realWork = () => {
-  const [a, b] = readJournal().entries.slice(-2)
+  const [a, b] = workEntries(readJournal().entries)
   return {
     pipeline: readFileSync(join(HQ_MIGRATIONS_FOLDER, `${a?.tag}.sql`), "utf8"),
     appendOnly: readFileSync(join(HQ_MIGRATIONS_FOLDER, `${b?.tag}.sql`), "utf8"),
@@ -370,9 +196,10 @@ const realWork = () => {
 describe("the work pipeline migrations (files)", () => {
   const { entries } = readJournal()
 
-  it("the journal ends with <A>_work_pipeline then <B>_work_events_append_only and holds BASELINE_ENTRIES + 2 entries", () => {
-    expect(entries).toHaveLength(BASELINE_ENTRIES + 2)
-    const [a, b] = entries.slice(-2)
+  it("the journal holds <A>_work_pipeline then <B>_work_events_append_only consecutively", () => {
+    const [a, b] = workEntries(entries)
+    expect(entries.indexOf(b as JournalEntry)).toBe(entries.indexOf(a as JournalEntry) + 1)
+    expect(entries.indexOf(a as JournalEntry)).toBe(BASELINE_ENTRIES)
     expect(a?.tag).toMatch(/^\d{4}_work_pipeline$/)
     expect(b?.tag).toMatch(/^\d{4}_work_events_append_only$/)
     // Numbered by position: the next two free numbers after the baseline, in order.
@@ -381,10 +208,10 @@ describe("the work pipeline migrations (files)", () => {
     expect(entries.map((e) => e.idx)).toEqual(entries.map((_, i) => i))
     // Strictly later than the entry before, or drizzle skips the migration.
     entries.slice(1).forEach((e, i) => expect(e.when, e.tag).toBeGreaterThan(entries[i]?.when ?? 0))
-    for (const e of entries.slice(-2)) {
-      expect(readdirSync(HQ_MIGRATIONS_FOLDER)).toContain(`${e.tag}.sql`)
+    for (const e of [a, b]) {
+      expect(readdirSync(HQ_MIGRATIONS_FOLDER)).toContain(`${e?.tag}.sql`)
       expect(readdirSync(join(HQ_MIGRATIONS_FOLDER, "meta"))).toContain(
-        `${e.tag.slice(0, 4)}_snapshot.json`,
+        `${e?.tag.slice(0, 4)}_snapshot.json`,
       )
     }
   })
@@ -398,7 +225,7 @@ describe("the work pipeline migrations (files)", () => {
   })
 
   it("the two migrations only add: their SQL files contain no DROP, no ALTER of an existing table and no DELETE", () => {
-    const [a, b] = entries.slice(-2)
+    const [a, b] = workEntries(entries)
     const [pipeline, appendOnly] = [a, b].map((e) =>
       readFileSync(join(HQ_MIGRATIONS_FOLDER, `${e?.tag}.sql`), "utf8"),
     )
@@ -418,7 +245,7 @@ describe("the work pipeline migrations (files)", () => {
 
   it("the only-add check refuses what would alter an existing table, however it is written", () => {
     const real = readFileSync(
-      join(HQ_MIGRATIONS_FOLDER, `${entries.at(-1)?.tag}.sql`),
+      join(HQ_MIGRATIONS_FOLDER, `${workEntries(entries)[1]?.tag}.sql`),
       "utf8",
     ).trimEnd()
     expect(onlyAddsViolations(real)).toEqual([])
@@ -502,7 +329,7 @@ ${real.slice(real.indexOf("CREATE TRIGGER"))}`
   })
 
   it("the catalog: the two migrations change nothing that existed and add only the work pipeline", async () => {
-    expect(await catalogViolations(realWork())).toEqual([])
+    expect(await workCatalog(realWork())).toEqual([])
   }, 60_000)
 
   it("the catalog test refuses what only Postgres's own reading reveals", async () => {
@@ -548,14 +375,17 @@ ${real.slice(real.indexOf("CREATE TRIGGER"))}`
       },
     }
     for (const [name, mutant] of Object.entries(mutants)) {
-      const violations = await catalogViolations(mutant)
+      const violations = await workCatalog(mutant)
       expect(violations, name).not.toEqual([])
       expect(violations.join("\n"), name).toMatch(mutant.expect)
     }
   }, 120_000)
 
   it("the identity clause is in the SQL: number is GENERATED ALWAYS AS IDENTITY", () => {
-    const first = readFileSync(join(HQ_MIGRATIONS_FOLDER, `${entries.at(-2)?.tag}.sql`), "utf8")
+    const first = readFileSync(
+      join(HQ_MIGRATIONS_FOLDER, `${workEntries(entries)[0]?.tag}.sql`),
+      "utf8",
+    )
     expect(first).toMatch(/"number" integer GENERATED ALWAYS AS IDENTITY/)
   })
 })

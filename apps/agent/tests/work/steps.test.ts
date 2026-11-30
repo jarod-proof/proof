@@ -4,6 +4,7 @@ import { NOTE_MAX_CHARS } from "@proof/hq/src/work/constants"
 import { FatalError } from "eve/workflow"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest"
 import { log } from "#lib/log.js"
+import { PolicyRefusal } from "#lib/policy/gate.js"
 import {
   ATTEMPT_CAPS,
   beginStation,
@@ -176,20 +177,22 @@ describe("hq down", () => {
     const atLimit = await beginStation(call).catch((e: unknown) => e)
     expect(atLimit).toBeInstanceOf(FatalError)
 
-    // The item read fails (every GET of an item by id): nothing is known, the build proceeds.
+    // The item read fails (every GET of an item by id): K4 (Phase 5): nothing can be reserved, so
+    // the station is refused (PolicyRefusal) where it used to proceed unrecorded.
     const bridge = useRealHq(hq, (method, path) =>
       method === "GET" && /^\/v1\/work-items\/[0-9a-f-]{36}$/.test(path)
         ? "unavailable"
         : undefined,
     )
     resetRecorderStats()
-    await expect(beginStation(call)).resolves.toBeNull()
+    await expect(beginStation(call)).rejects.toThrow(PolicyRefusal)
     expect(bridge.requests.some((r) => r.startsWith("GET /v1/work-items/"))).toBe(true)
     expect(recorderStats().dropped).toBeGreaterThan(0)
 
-    // hq entirely unreachable: every step returns and nothing throws.
+    // hq entirely unreachable: endStation and failStation return and never throw; beginStation
+    // refuses (K4), as it must: nothing can be asked.
     useRealHq(hq, () => "unreachable")
-    await expect(beginStation(call)).resolves.toBeNull()
+    await expect(beginStation(call)).rejects.toThrow(PolicyRefusal)
     const record = { itemId, attemptId: "a", kind: "fix" as const, key: `s:c:reviewer` }
     await expect(
       endStation(
@@ -223,9 +226,10 @@ describe("a lost response", () => {
       method === "POST" && path.endsWith("/attempts") ? "lose-response" : undefined,
     )
     resetRecorderStats()
-    expect(
-      await beginStation(callOf("implementer", issue(lostTwice.n), { attemptLimit: 3 })),
-    ).toBeNull()
+    // K4 (Phase 5): the reservation that could not be made is a refusal, not an unrecorded build.
+    await expect(
+      beginStation(callOf("implementer", issue(lostTwice.n), { attemptLimit: 3 })),
+    ).rejects.toThrow(PolicyRefusal)
     // Exactly two starts were sent (the first and the one inline retry), and hq holds one attempt.
     expect(
       bridge.requests.filter((r) => r.endsWith("/attempts") && r.startsWith("POST")),
@@ -371,6 +375,9 @@ describe("no hq call in a workflow body", () => {
     expect(recordSource.match(/createHqClient\(/g) ?? []).toHaveLength(1)
     expect(attemptsSource).not.toMatch(/createHqClient/)
     expect(sharedSource).not.toMatch(/createHqClient/)
-    expect([...attemptsSource.matchAll(/: stepHq\(\)/g)]).toHaveLength(4)
+    // K4 (Phase 5): beginStation builds its client as `const client = stepHq()` (before the subject check, then
+    // `hq = client`), so the call sites of the `: stepHq()` form are the other three steps.
+    expect([...attemptsSource.matchAll(/: stepHq\(\)/g)]).toHaveLength(3)
+    expect([...attemptsSource.matchAll(/= stepHq\(\)/g)]).toHaveLength(1)
   })
 })

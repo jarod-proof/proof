@@ -46,6 +46,8 @@ export interface ItemPageProps {
   issueUrl: string | null
   /** The approving founder's name when the container knows it (hq stores an id, never shown). */
   approvedBy?: string | null
+  /** hq's merge verdict as a node for the pull request panel (the container reads it); omitted: none. */
+  gateNote?: ReactNode
 }
 
 const REPORTED_NEVER = "time not reported"
@@ -619,6 +621,7 @@ export function ItemPage({
   dispatch,
   issueUrl,
   approvedBy = null,
+  gateNote,
 }: ItemPageProps) {
   const titleId = useId()
   const locked = actions.pending !== null
@@ -745,6 +748,7 @@ export function ItemPage({
               repo={item.repo}
               reviewer={newestReviewer(item)}
               approvedBy={approvedBy}
+              gateNote={gateNote}
             />
           ) : (
             <Section id="pull-request" title="Pull request">

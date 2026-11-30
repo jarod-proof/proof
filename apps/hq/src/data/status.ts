@@ -16,6 +16,7 @@ import {
   workItems,
 } from "../db/schema"
 import { WORK_STAGES } from "../work/machine"
+import { readPause } from "./pause"
 import { type Allowance, readAllowance } from "./spend"
 import { workTablesExist } from "./work-available"
 import { workBoard } from "./work-board"
@@ -34,6 +35,8 @@ export interface FactoryStatusRow {
   allowance: Allowance
   /** Null when the work tables do not exist yet (an hq deployed before step 05). */
   work: WorkCounts | null
+  /** The kill switch: `paused` is the one `readPause` reads (and `get_autonomy_policy.pause` too). */
+  autonomy: { paused: boolean }
 }
 
 /**
@@ -83,5 +86,6 @@ export async function factoryStatus(db: Database, now: Date): Promise<FactorySta
     runners,
     allowance: await readAllowance(db, now),
     work: await workCounts(db, now),
+    autonomy: { paused: (await readPause(db)).paused },
   }
 }

@@ -1294,7 +1294,7 @@ describe("leases on one sandbox never overlap", () => {
 
 describe("token scopes", () => {
   test("no scope except repo-push can write repository contents, and none can change workflows by default", () => {
-    for (const scope of ["repo-read", "repo-triage", "repo-push"] as const) {
+    for (const scope of ["repo-read", "repo-triage", "repo-push", "repo-probe"] as const) {
       const { optional, required } = permissionsFor(scope)
       const all = [...required, ...optional]
       expect(all).not.toContain("workflows:write")
@@ -1381,7 +1381,7 @@ describe("token scopes", () => {
   test("a strict mint never takes a wider rung, whatever the setting, and its failure is a NarrowTokenError", async () => {
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined)
     for (const setting of ["", "repository", "installation"]) {
-      for (const scope of ["repo-read", "repo-triage", "repo-push"] as const) {
+      for (const scope of ["repo-read", "repo-triage", "repo-push", "repo-probe"] as const) {
         resetTokenScopeMemo()
         vi.stubEnv("FACTORY_TOKEN_FALLBACK", setting)
         const requests: (readonly string[] | null)[] = []
@@ -1427,7 +1427,7 @@ describe("token scopes", () => {
  * rungs every time, and remembers only that it was refused, briefly.
  */
 describe("strict minting", () => {
-  const SCOPES = ["repo-read", "repo-triage", "repo-push"] as const
+  const SCOPES = ["repo-read", "repo-triage", "repo-push", "repo-probe"] as const
   const rungsOf = (scope: TokenScope): (readonly string[])[] => {
     const { optional, required } = TOKEN_SCOPES[scope]
     return optional.length > 0 ? [[...required, ...optional], required] : [required]

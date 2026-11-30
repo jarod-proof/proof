@@ -1,30 +1,42 @@
-import { Button } from "@proof/ui/components/ui/button"
 import type { ReactNode } from "react"
 
-import type { FactoryStatus, Policy } from "../api/schemas"
-import { NotConfigured } from "../components/not-configured"
+import {
+  HARD_CEILING,
+  LEVELS,
+  levelIndex,
+  type Level,
+  type NotificationChannel,
+  type NotificationEvent,
+  type SignalClass,
+  SIGNAL_CLASSES,
+} from "../../../src/policy/constants"
+import type {
+  AutonomyPolicyView,
+  FactoryStatus,
+  Policy,
+  PolicyChangeView,
+  PolicyConfigView,
+  ViolationView,
+} from "../api/schemas"
+import { AutonomyTable } from "../components/autonomy-table"
+import { BudgetFields, ReserveField } from "../components/budget-fields"
+import { NotificationRules } from "../components/notification-rules"
 import { PageHeader } from "../components/page-header"
+import { PolicyBar } from "../components/policy-bar"
+import { PolicyChangeLog } from "../components/policy-change-log"
+import { SandboxTools } from "../components/sandbox-tools"
 import { Section } from "../components/section"
+import { TierEditor } from "../components/tier-editor"
+import { ViolationList } from "../components/violation-list"
+import { LEVEL_LABELS, strayViolations, violationsOf } from "../lib/policy-draft"
+import { ago } from "../lib/relative-time"
 
 export const RUNNER_TITLE = "Runner and policy"
 export const RUNNER_SUBTITLE = "what runs on your machine, and how much freedom it has"
 
-/** The screen's header: no button (there is nothing the page may do). */
-export function RunnerHeader() {
-  return <PageHeader title={RUNNER_TITLE} subtitle={RUNNER_SUBTITLE} />
-}
-
-const MINUTE = 60_000
-const HOUR = 60 * MINUTE
-const DAY = 24 * HOUR
-
-/** Relative to hq's own clock (`status.now`), as the sidebar's runner card words it. */
-function ago(from: string, now: string): string {
-  const ms = Math.max(0, Date.parse(now) - Date.parse(from))
-  if (ms < MINUTE) return "just now"
-  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m ago`
-  if (ms < DAY) return `${Math.floor(ms / HOUR)}h ago`
-  return `${Math.floor(ms / DAY)}d ago`
+/** The screen's header; the kill switch sits in it (a founder-only control, passed in by its owner). */
+export function RunnerHeader({ pauseControl }: { pauseControl?: ReactNode }) {
+  return <PageHeader title={RUNNER_TITLE} subtitle={RUNNER_SUBTITLE} actions={pauseControl} />
 }
 
 /** `2026-11-17 08:00 UTC`: a fixed zone, so the screen reads the same everywhere. */
@@ -62,34 +74,17 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-const NOT_SET = <span className="text-faint">not set</span>
+/** A limit written in code: the label above its value, read-only, with what it would take to change it. */
+function Pinned({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5 text-[13px]">
+      <dt className="font-medium text-foreground">{label}</dt>
+      <dd className="m-0 min-w-0 text-xs leading-normal wrap-anywhere text-soft">{children}</dd>
+    </div>
+  )
+}
 
-const NOTIFICATION_ROWS = [
-  "Tier 1 approval needed",
-  "Guardrail tripped or auto-revert",
-  "Factory silent",
-  "Agent question with no default",
-  "Everything else",
-]
-
-const BUDGET_LABELS = ["Attempts per item", "Attempts per day", "Turn limit", "Timeout"]
-
-const SIGNAL_CLASSES = [
-  "Sentry error",
-  "CI failure on main",
-  "PostHog rage clicks",
-  "PostHog funnel drop",
-  "Design comment",
-  "Payments and auth paths",
-]
-
-const LEVELS = [
-  { level: "observe", label: "Observe" },
-  { level: "open_pr", label: "Open PR" },
-  { level: "auto_merge", label: "Auto-merge" },
-] as const
-
-const TIERS = ["Tier 1 · Irreversible", "Tier 2 · Core journeys", "Tier 3 · Everything else"]
+const IN_CODE = "set in code, needs a founder decision record"
 
 function LocalRunner({ status }: { status: FactoryStatus }) {
   return (
@@ -132,7 +127,19 @@ function LocalRunner({ status }: { status: FactoryStatus }) {
   )
 }
 
-function PlanHeadroom({ allowance }: { allowance: FactoryStatus["allowance"] }) {
+function PlanHeadroom({
+  allowance,
+  reserve,
+  onReserve,
+  enforcement,
+  violations,
+}: {
+  allowance: FactoryStatus["allowance"]
+  reserve: number
+  onReserve(next: number): void
+  enforcement: AutonomyPolicyView["enforcement"]["headroomReserve"]
+  violations: readonly ViolationView[]
+}) {
   const percent = capLeftPercent(allowance)
   const total = allowance.capUsd + allowance.grantedUsd
   return (
@@ -156,47 +163,66 @@ function PlanHeadroom({ allowance }: { allowance: FactoryStatus["allowance"] }) 
         <p className="m-0 text-xs leading-normal text-muted-foreground">
           hq counts the Eve spend cap; Claude plan quota has no API, so no plan figure is shown.
         </p>
+        <ReserveField
+          value={reserve}
+          onChange={onReserve}
+          enforcement={enforcement}
+          violations={violations}
+        />
       </Section>
     </Card>
   )
 }
 
-function Heartbeat() {
+function Heartbeat({
+  value,
+  onChange,
+  enforcement,
+  violations,
+}: {
+  value: PolicyConfigView["notifications"]
+  onChange(event: NotificationEvent, channel: NotificationChannel): void
+  enforcement: AutonomyPolicyView["enforcement"]["notifications"]
+  violations: readonly ViolationView[]
+}) {
   return (
     <Card>
       <Section id="runner-beat" title="Heartbeat and notifications">
         <dl className="m-0 flex flex-col gap-2.5">
           <Fact label="Heartbeat">Not reported</Fact>
         </dl>
-        <ul className="m-0 flex list-none flex-col p-0">
-          {NOTIFICATION_ROWS.map((label) => (
-            <li
-              key={label}
-              className="flex justify-between gap-3 border-t border-border py-2 text-[12.5px]"
-            >
-              <span className="text-soft">{label}</span>
-              <span className="font-mono text-[11px] text-faint">not set</span>
-            </li>
-          ))}
-        </ul>
-        <NotConfigured phase="a later phase" what="runner heartbeat and phone alerts" />
+        <NotificationRules
+          value={value}
+          onChange={onChange}
+          enforcement={enforcement}
+          violations={violations}
+        />
       </Section>
     </Card>
   )
 }
 
-function Budgets() {
+function Budgets({
+  autonomy,
+  draft,
+  onAttempts,
+  violations,
+}: {
+  autonomy: AutonomyPolicyView
+  draft: PolicyConfigView
+  onAttempts(next: PolicyConfigView["attempts"]): void
+  violations: readonly ViolationView[]
+}) {
   return (
     <Card>
       <Section id="runner-budgets" title="Budgets per attempt">
-        <dl className="m-0 flex flex-col gap-2.5">
-          {BUDGET_LABELS.map((label) => (
-            <Fact key={label} label={label}>
-              {NOT_SET}
-            </Fact>
-          ))}
-        </dl>
-        <NotConfigured phase="Phase 5" what="the budgets of an attempt" />
+        <BudgetFields
+          value={draft.attempts}
+          savedPerItem={autonomy.policy.attempts.perItem}
+          onChange={onAttempts}
+          enforcement={autonomy.enforcement}
+          violations={violations}
+        />
       </Section>
     </Card>
   )
@@ -241,108 +267,287 @@ function ApprovalRules({ policy }: { policy: Policy }) {
   )
 }
 
-function Autonomy() {
+function Autonomy({
+  autonomy,
+  draft,
+  onLevel,
+  violations,
+}: {
+  autonomy: AutonomyPolicyView
+  draft: PolicyConfigView
+  onLevel(cls: SignalClass, level: Level): void
+  violations: readonly ViolationView[]
+}) {
   return (
     <Card>
       <Section id="runner-autonomy" title="Autonomy by signal class">
-        <p className="m-0 text-[13px] text-soft">
-          Today agents can only propose; a founder decides every proposal.
-        </p>
-        <NotConfigured
-          id="runner-autonomy-note"
-          phase="Phase 5"
-          what="the autonomy level of each signal class"
+        <AutonomyTable
+          value={draft.autonomy}
+          saved={autonomy.policy.autonomy}
+          onChange={onLevel}
+          decisions={autonomy.decisions}
+          effective={autonomy.effective}
+          enforcement={autonomy.enforcement.autonomy}
+          violations={violations}
         />
-        <ul className="m-0 flex list-none flex-col p-0">
-          {SIGNAL_CLASSES.map((name) => (
-            <li
-              key={name}
-              className="flex flex-col gap-2 border-t border-border py-2.5 text-[13px] sm:flex-row sm:items-center sm:gap-3"
-            >
-              <span className="min-w-0 font-medium text-foreground sm:flex-[0_0_46%]">{name}</span>
-              <fieldset
-                aria-describedby="runner-autonomy-note"
-                className="m-0 flex min-w-0 flex-1 gap-1 border-0 p-0"
-              >
-                <legend className="sr-only">Level for {name}</legend>
-                {LEVELS.map(({ level, label }) => (
-                  <Button
-                    key={level}
-                    type="button"
-                    variant="outline"
-                    disabled
-                    data-level={level}
-                    className="min-h-touch min-w-0 flex-1 px-1.5 text-xs"
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </fieldset>
-            </li>
-          ))}
-        </ul>
       </Section>
     </Card>
   )
 }
 
-function Tiers() {
+/** What a founder's decision allows, read from hq: never a switch on this screen. */
+function decidedText(allowed: boolean, on: boolean, extra: string): string {
+  return allowed
+    ? `${on ? "On" : "Off"}: allowed by a founder decision, set in code. ${extra}`
+    : `Off: ${IN_CODE}. ${extra}`
+}
+
+function Limits({ autonomy }: { autonomy: AutonomyPolicyView }) {
+  const { decisions, policy } = autonomy
+  const highest = SIGNAL_CLASSES.map((cls) => {
+    const cap =
+      levelIndex(decisions.levelCeiling[cls]) < levelIndex(HARD_CEILING[cls])
+        ? decisions.levelCeiling[cls]
+        : HARD_CEILING[cls]
+    return levelIndex(cap)
+  }).reduce((a, b) => Math.max(a, b), 0)
+  const top = LEVELS[highest] ?? "observe"
+  return (
+    <Card>
+      <Section
+        id="runner-limits"
+        title="Limits set in code"
+        description="What the founders decided lives in code. None of it can be set from this screen."
+      >
+        <dl className="m-0 flex flex-col gap-3">
+          <Pinned label="Highest level">
+            {`${LEVEL_LABELS[top]}. Readiness setup is capped at ${LEVEL_LABELS[HARD_CEILING.readiness_setup]} whatever is decided; ${IN_CODE}.`}
+          </Pinned>
+          <Pinned label="Agents start work on their own">
+            {decidedText(
+              decisions.autoDispatch,
+              policy.flags.autoDispatch,
+              "A founder starts every attempt until then.",
+            )}
+          </Pinned>
+          <Pinned label="Auto-merge">
+            {decidedText(
+              decisions.autoMerge,
+              policy.flags.autoMergeByPolicy,
+              `Largest diff for auto-merge: ${policy.autoMerge.maxDiffLines} lines, inert while it is off.`,
+            )}
+          </Pinned>
+          <Pinned label="Default answer after a timeout">
+            {decidedText(
+              decisions.defaultAfterTimeout,
+              policy.flags.defaultAfterTimeout,
+              `After ${policy.flags.defaultAfterMinutes} minutes, inert while it is off.`,
+            )}
+          </Pinned>
+          <Pinned label="Merge executor">{`Off: not built; ${IN_CODE}.`}</Pinned>
+        </dl>
+      </Section>
+    </Card>
+  )
+}
+
+function Tiers({
+  autonomy,
+  draft,
+  onTiers,
+  violations,
+}: {
+  autonomy: AutonomyPolicyView
+  draft: PolicyConfigView
+  onTiers(next: PolicyConfigView["tiers"]): void
+  violations: readonly ViolationView[]
+}) {
   return (
     <Card>
       <Section id="runner-tiers" title="Tests and gates by blast radius">
-        <NotConfigured phase="Phase 5" what="the checks and gates of each tier" />
-        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
-          {TIERS.map((name) => (
-            <li
-              key={name}
-              className="flex flex-wrap justify-between gap-x-3 gap-y-1 rounded-control border border-border bg-muted px-3.5 py-3"
-            >
-              <span className="text-[13px] font-semibold text-foreground">{name}</span>
-              <span className="text-xs text-faint">Gate: not set</span>
-            </li>
-          ))}
-        </ul>
+        <TierEditor
+          value={draft.tiers}
+          onChange={onTiers}
+          neverAutoMerge={autonomy.neverAutoMerge}
+          violations={violations}
+        />
       </Section>
     </Card>
   )
 }
 
-function Sandbox() {
+function Sandbox({
+  value,
+  onChange,
+  enforcement,
+  violations,
+}: {
+  value: string[]
+  onChange(next: string[]): void
+  enforcement: AutonomyPolicyView["enforcement"]["sandboxTools"]
+  violations: readonly ViolationView[]
+}) {
   return (
     <Card>
       <Section id="runner-sandbox" title="Sandbox for every attempt">
-        <dl className="m-0 flex flex-col gap-2.5">
-          <Fact label="Sandbox">Not reported</Fact>
-        </dl>
-        <NotConfigured phase="a later phase" what="the per-attempt sandbox" />
+        <SandboxTools
+          value={value}
+          onChange={onChange}
+          enforcement={enforcement}
+          violations={violations}
+        />
       </Section>
     </Card>
   )
 }
 
+export interface RunnerPageProps {
+  status: FactoryStatus
+  policy: Policy
+  /** `get_autonomy_policy`: the saved policy, what the founders decided, what hq enforces. */
+  autonomy: AutonomyPolicyView
+  /** The saved versions, newest first; `null` while the log loads (or failed, with `changesFailed`). */
+  changes: PolicyChangeView[] | null
+  changesFailed?: boolean
+  /** The policy being edited. Equal to the saved one while nothing is edited. */
+  draft: PolicyConfigView
+  onDraft(next: PolicyConfigView): void
+  /** Every field hq (or the screen's own bounds) will not accept, by path. */
+  violations: ViolationView[]
+  dirty: boolean
+  /** hq is still looking at the latest edit. */
+  checking: boolean
+  /** hq could not be asked about the latest edit: Save stays possible, hq checks again at the save. */
+  checkFailed?: boolean
+  saving: boolean
+  /** hq's refusal of the last save, in its own words. */
+  saveError: string | null
+  /** The last save met a policy that changed since the draft began. */
+  conflict: boolean
+  /** The line a successful save returned. */
+  notice?: string | null
+  onSave(note?: string): void
+  onDiscard(): void
+  onReload(): void
+  /** The kill switch, hosted in the header (its owner reads hq's status for it). */
+  pauseControl: ReactNode
+}
+
 /**
- * Runner and policy, read-only. What hq knows (the three runners, the Eve cap, what it enforces)
- * is shown; everything it does not know or cannot set is a structure with a "not set" or "Not
- * reported" and a disabled control. Nothing here can be changed or sent.
+ * Runner and policy. What hq knows (the three runners, the Eve cap, what it enforces) is shown;
+ * everything else is a control that edits the draft, and only the draft: nothing is sent until a
+ * founder presses Save changes in the bar, and hq judges the whole policy again at that save. What
+ * the founders decided is shown as it is, read-only, with the words that say how it changes.
  */
-export function RunnerPage({ status, policy }: { status: FactoryStatus; policy: Policy }) {
+export function RunnerPage({
+  status,
+  policy,
+  autonomy,
+  changes,
+  changesFailed = false,
+  draft,
+  onDraft,
+  violations,
+  dirty,
+  checking,
+  checkFailed = false,
+  saving,
+  saveError,
+  conflict,
+  notice = null,
+  onSave,
+  onDiscard,
+  onReload,
+  pauseControl,
+}: RunnerPageProps) {
+  const enforcement = autonomy.enforcement
+  const stray = strayViolations(violations)
+  const showBar = dirty || saving || saveError !== null || conflict
   return (
     <>
-      <RunnerHeader />
-      <div className="flex flex-wrap items-start gap-4">
+      <RunnerHeader pauseControl={pauseControl} />
+      {notice ? (
+        <output className="m-0 block text-sm text-success wrap-anywhere">{notice}</output>
+      ) : null}
+      <fieldset
+        aria-label="Policy editor"
+        disabled={saving}
+        className="m-0 flex min-w-0 flex-wrap items-start gap-4 border-0 p-0"
+      >
         <div className="flex min-w-0 flex-[1_1_380px] flex-col gap-4">
           <LocalRunner status={status} />
-          <PlanHeadroom allowance={status.allowance} />
-          <Heartbeat />
-          <Budgets />
+          <PlanHeadroom
+            allowance={status.allowance}
+            reserve={draft.headroomReservePercent}
+            onReserve={(next) => onDraft({ ...draft, headroomReservePercent: next })}
+            enforcement={enforcement.headroomReserve}
+            violations={violationsOf(violations, "reserve")}
+          />
+          <Heartbeat
+            value={draft.notifications}
+            onChange={(event, channel) =>
+              onDraft({ ...draft, notifications: { ...draft.notifications, [event]: channel } })
+            }
+            enforcement={enforcement.notifications}
+            violations={violationsOf(violations, "notifications")}
+          />
+          <Budgets
+            autonomy={autonomy}
+            draft={draft}
+            onAttempts={(attempts) => onDraft({ ...draft, attempts })}
+            violations={violationsOf(violations, "budgets")}
+          />
         </div>
         <div className="flex min-w-0 flex-[2_1_520px] flex-col gap-4">
           <ApprovalRules policy={policy} />
-          <Autonomy />
-          <Tiers />
-          <Sandbox />
+          <Autonomy
+            autonomy={autonomy}
+            draft={draft}
+            onLevel={(cls, level) =>
+              onDraft({ ...draft, autonomy: { ...draft.autonomy, [cls]: level } })
+            }
+            violations={violationsOf(violations, "autonomy")}
+          />
+          <Limits autonomy={autonomy} />
+          <Tiers
+            autonomy={autonomy}
+            draft={draft}
+            onTiers={(tiers) => onDraft({ ...draft, tiers })}
+            violations={violationsOf(violations, "tiers")}
+          />
+          <Sandbox
+            value={draft.sandboxTools}
+            onChange={(sandboxTools) => onDraft({ ...draft, sandboxTools })}
+            enforcement={enforcement.sandboxTools}
+            violations={violationsOf(violations, "sandbox")}
+          />
+          <Card>
+            <Section id="runner-log" title="Change log">
+              <PolicyChangeLog changes={changes} failed={changesFailed} now={status.now} />
+            </Section>
+          </Card>
         </div>
-      </div>
+      </fieldset>
+      {showBar ? (
+        <PolicyBar
+          saving={saving}
+          canSave={!checking && violations.length === 0 && !conflict}
+          checking={checking}
+          problems={violations.length}
+          error={saveError}
+          conflict={conflict}
+          onSave={onSave}
+          onDiscard={onDiscard}
+          onReload={onReload}
+        >
+          <ViolationList violations={stray} />
+          {checkFailed ? (
+            <p className="m-0 text-xs text-faint">
+              Could not check with hq. hq checks the whole policy again when you save.
+            </p>
+          ) : null}
+        </PolicyBar>
+      ) : null}
     </>
   )
 }

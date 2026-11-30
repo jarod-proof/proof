@@ -1,11 +1,22 @@
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
+import type { Database } from "@proof/db"
 import { AppError } from "@proof/errors"
 import { and, asc, eq } from "drizzle-orm"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 
-import { attempts, contractItems, pullRequests, workItemEvents, workItems } from "../db/schema"
+import {
+  attempts,
+  autonomyPolicies,
+  contractItems,
+  pullRequests,
+  workItemEvents,
+  workItems,
+} from "../db/schema"
+import { DEFAULT_POLICY } from "../policy/defaults"
+import { FOUNDER_DECISIONS } from "../policy/founder-decisions"
+import type { FounderDecisions } from "../policy/types"
 import { ATTEMPT_LEASE_MINUTES, NOTE_MAX_CHARS } from "../work/constants"
 import type { AttemptKind } from "../work/machine"
 import { createHqTestDb } from "../testing"
@@ -29,6 +40,27 @@ import {
 import { loadFacts, lockItem, resolveItem } from "./work-items"
 
 const AGENT = { type: "agent", id: "agent-key" } as const
+
+/**
+ * Phase 5: the policy's own dispatch is refused unless the founders decided it and the policy says
+ * so. These tests are about what `requestAttempt` records for that origin, so they say both: a stored
+ * policy with GitHub issues at Open PR and the flag on, and the decisions that allow it (input only).
+ */
+const DISPATCH_DECIDED: FounderDecisions = {
+  levelCeiling: { ...FOUNDER_DECISIONS.levelCeiling },
+  autoDispatch: { allowed: true },
+  autoMerge: { allowed: false, tiers: [] },
+  defaultAfterTimeout: { allowed: false },
+}
+async function storeDispatchPolicy(database: Database) {
+  const config = structuredClone(DEFAULT_POLICY)
+  config.autonomy.github_issue = "open_pr"
+  config.flags.autoDispatch = true
+  await database
+    .insert(autonomyPolicies)
+    .values({ version: 1, config, createdAt: NOW, createdBy: "test" })
+    .onConflictDoNothing()
+}
 const FOUNDER = "founder-1"
 
 const REVIEW = { verdict: "approve", summary: "Looks right." } as const
@@ -487,12 +519,14 @@ describe("attempts (in-process Postgres)", () => {
 
     it("requestAttempt records the origin on the event and moves no state", async () => {
       const item = await seedItem(db(), { state: "triage" })
+      await storeDispatchPolicy(db())
       await requestAttempt(db(), {
         itemId: item.id,
         kind: "investigate",
         origin: "policy_dispatch",
         founderId: FOUNDER,
         now: NOW,
+        decisions: DISPATCH_DECIDED,
       })
       expect(await stateOf(item.id)).toBe("triage")
       const [event] = await events(item.id)
@@ -682,12 +716,14 @@ describe("attempts (in-process Postgres)", () => {
       expect(await db().select().from(attempts)).toHaveLength(0)
       for (const origin of ["founder_request", "policy_dispatch"] as const) {
         const fresh = await seedItem(db(), { state: "triage" })
+        await storeDispatchPolicy(db())
         const made = await requestAttempt(db(), {
           itemId: fresh.id,
           kind: "investigate",
           origin,
           founderId: FOUNDER,
           now: NOW,
+          decisions: DISPATCH_DECIDED,
         })
         expect(made.status).toBe("requested")
       }

@@ -207,6 +207,27 @@ everywhere: a new concept gets a line here before it gets code. Keep each entry 
   watched; a recurring signal or a failing contract item reopens it, a quiet window makes it `done`.
 - **Needs you** — a work item that waits on a founder: a pending merge approval, an open agent question,
   a spent attempt budget or an attempt that stopped reporting.
+- **Policy** — the versioned settings a founder edits (`PolicyConfig`: levels, tiers, attempt counts,
+  notification channels, sandbox tools; never money, grants or trust). It can only narrow what the
+  founders decided: validation refuses any config above the committed ceiling.
+- **Autonomy level** — how far the agent may take a signal class on its own: `observe`, `open_pr` or
+  `auto_merge`. Each class has a hard ceiling in code, then the founders' ceiling, then what a repo's
+  readiness unlocks; the lowest wins.
+- **Gate tier** — a change's blast radius from the paths it touches: tier 1 (irreversible, a founder
+  always), tier 2 (core journeys) or tier 3 (everything else). An unknown or incomplete file list is
+  tier 1.
+- **Kill switch** — `Pause all agents`: a person's action that stops every start of an attempt, and any
+  attempt at its next station, until a person resumes. Signals, reads and chat keep working.
+- **Readiness check** — one fact about a repo (reproduce, detect, verify or undo) from a probe or a
+  founder's attestation. It is evidence: it can only lower what an agent may do, never raise it.
+- **Policy audit** — the append-only record of what the policy decided and who changed it: saves and
+  refused saves, pauses and resumes, refused starts, recorded results, attestations and setup
+  requests. A trigger refuses any update or delete; a refusal loop writes one row a minute.
+- **Attestation** — a founder's word that a readiness check holds for a repo, good for 30 days (a
+  person only: no key or token can make one). It is the only thing besides a probe that makes a
+  check pass, and every auto-merge unlock needs it for the undo checks.
+- **Founder decision** — a widening of what an agent may do without a founder, recorded in a founder's
+  own words and committed as `FOUNDER_DECISIONS`. Undecided is the default: Observe and Open PR only.
 
 ## The web app
 

@@ -215,9 +215,25 @@ const network = vi.fn(() => {
   throw new Error("the intake routes must not reach the network")
 })
 
+/**
+ * The one call the route makes: hq's answer to "may agents start?" (`check_attempt_start`), asked
+ * before an unattended session starts. hq says yes here; `tests/channels/intake-policy.test.ts` is
+ * where it says no. Anything else the route sends over the wire still fails the suite.
+ */
+const hqAllowsStart = (url: string): Promise<Response> =>
+  url.endsWith("/v1/autonomy/attempt-checks")
+    ? Promise.resolve(
+        new Response(
+          JSON.stringify({ allowed: true, reason: null, message: null, attemptLimit: null }),
+        ),
+      )
+    : (network() as never)
+
 beforeEach(() => {
   network.mockClear()
-  vi.stubGlobal("fetch", network)
+  vi.stubEnv("HQ_BASE_URL", "http://hq.test")
+  vi.stubEnv("HQ_AGENT_API_KEY", "test-key")
+  vi.stubGlobal("fetch", hqAllowsStart)
 })
 
 afterEach(() => {

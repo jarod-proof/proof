@@ -14,6 +14,7 @@ import {
   type MockInstance,
 } from "vitest"
 import { log } from "#lib/log.js"
+import { POLICY_REFUSAL_PREFIX } from "#lib/work/attempts-shared.js"
 import * as attempts from "#lib/work/attempts.js"
 import runAnalyst from "#tools/run_analyst.js"
 import runImplementer from "#tools/run_implementer.js"
@@ -129,6 +130,9 @@ let requests: string[]
 let failStation: MockInstance
 
 beforeEach(() => {
+  // Each test is a day of its own in hq: hq's daily attempt budget (40, the policy's) counts every
+  // attempt row of the UTC day, and this file starts more than 40 on one shared ledger.
+  hq.newDay()
   resetRecorderStats()
   vi.spyOn(log, "warn").mockImplementation(() => undefined)
   failStation = vi.spyOn(attempts, "failStation") as unknown as MockInstance
@@ -150,6 +154,14 @@ describe("the output a wrapper returns", () => {
     for (const auth of [issueAuth(n), null, CALLERS.summary, CALLERS.trusted]) {
       for (const station of ["analyst", "implementer", "reviewer"] as const) {
         const { ctx, sent, signal } = context({ auth, callId: `c-${station}` })
+        // K4 (Phase 5): a session with no item that is not a person's (no auth, a summary-only
+        // run) now has its analyst and implementer refused with nothing asked of the station;
+        // every other cell keeps its assertions (the null and summary reviewers run).
+        if (station !== "reviewer" && (auth === null || auth === CALLERS.summary)) {
+          await expect(run(station, ctx)).rejects.toThrow(POLICY_REFUSAL_PREFIX)
+          expect(sent).toEqual([])
+          continue
+        }
         const output = await run(station, ctx)
         if (station === "reviewer") {
           // The reviewer's head sha goes to the record, not to the orchestrator.
@@ -167,21 +179,22 @@ describe("the output a wrapper returns", () => {
       }
     }
     // The analyst's schema is the one the station always used.
-    const analyst = context({ auth: null })
+    // (K4: the schema identity is asserted for a session the gate lets through, a trusted mention.)
+    const analyst = context({ auth: CALLERS.trusted })
     await run("analyst", analyst.ctx)
     expect(analyst.sent[0]?.options?.outputSchema).toBe(ANALYST_OUTPUT_SCHEMA)
   })
 
   test("a failed, cancelled or empty station is the same tool error as before (stationOutput's message)", async () => {
     const failed = context({
-      auth: null,
+      auth: CALLERS.trusted,
       replies: { analyst: () => ({ status: "failed", error: { message: "no structure" } }) },
     })
     await expect(run("analyst", failed.ctx)).rejects.toThrow(
       "The analyst station failed: no structure",
     )
     const cancelled = context({
-      auth: null,
+      auth: CALLERS.trusted,
       replies: { implementer: () => ({ status: "cancelled" }) },
     })
     await expect(run("implementer", cancelled.ctx)).rejects.toThrow(
@@ -193,13 +206,23 @@ describe("the output a wrapper returns", () => {
     )
   })
 
-  test("a session that records nothing makes no hq request at all", async () => {
+  test("a session that records nothing makes no hq write: six check_attempt_start requests and nothing else", async () => {
+    // K4 (Phase 5): the null, summary-only and untrusted analysts and implementers are refused
+    // before any request beyond the pre-flight's own (an unattended session with no item throws
+    // before asking hq anything), and every reviewer and the trusted mention ask `check_attempt_start`
+    // once: trusted times three stations is three, plus the untrusted, null and summary reviewers.
     for (const auth of [null, CALLERS.summary, CALLERS.trusted, CALLERS.untrusted]) {
       for (const station of ["analyst", "implementer", "reviewer"] as const) {
-        await run(station, context({ auth }).ctx)
+        const refused = station !== "reviewer" && auth !== CALLERS.trusted
+        const { ctx } = context({ auth })
+        if (refused) {
+          await expect(run(station, ctx)).rejects.toThrow(POLICY_REFUSAL_PREFIX)
+        } else {
+          await run(station, ctx)
+        }
       }
     }
-    expect(requests).toEqual([])
+    expect(requests).toEqual(Array(6).fill("POST /v1/autonomy/attempt-checks"))
   })
 })
 
@@ -488,7 +511,9 @@ describe("a station that fails", () => {
         },
       },
     }).ctx
-    await expect(run("reviewer", ctx)).rejects.toBe(boom)
+    // K4 (Phase 5): with hq down the reviewer is refused before it runs (the gate fails closed),
+    // so it never reaches the station error this test used to pass through.
+    await expect(run("reviewer", ctx)).rejects.toThrow(POLICY_REFUSAL_PREFIX)
   })
 })
 
@@ -537,24 +562,40 @@ describe("the attempt limit", () => {
     expect(failStation).not.toHaveBeenCalled()
   })
 
-  test("any other beginStation failure leaves the station running unrecorded, and it is never given to failStation", async () => {
+  test("any beginStation failure stops the wrapper, and only a null return runs the station unrecorded", async () => {
+    // K4 (Phase 5, B2): every beginStation failure, the platform's `Step "begin" failed after 3
+    // retries` FatalError included, is rethrown by the wrapper: the station does not run and
+    // failStation is not called. A null RETURN is the one thing that runs a station unrecorded.
     const wrapped = new FatalError('Step "begin" failed after 3 retries: platform kill')
     vi.spyOn(attempts, "beginStation").mockRejectedValueOnce(wrapped)
     const { ctx, sent } = context({ auth: null })
-    await expect(run("implementer", ctx)).resolves.toBe(IMPLEMENTATION)
-    expect(sent).toHaveLength(1)
+    await expect(run("implementer", ctx)).rejects.toBe(wrapped)
+    expect(sent).toEqual([])
     expect(failStation).not.toHaveBeenCalled()
+    vi.spyOn(attempts, "beginStation").mockResolvedValueOnce(null)
+    const unrecorded = context({ auth: null })
+    await expect(run("implementer", unrecorded.ctx)).resolves.toBe(IMPLEMENTATION)
+    expect(unrecorded.sent).toHaveLength(1)
   })
 
   test("the analyst and the reviewer are not stopped by the limit", async () => {
+    // K4 (Phase 5, review round 2): both halves flip. `exhausted()` leaves the item in state
+    // `attempt` (finishAttempt never moves it), from which hq refuses an investigate start, so
+    // `check_attempt_start` allows the analyst but `adoptOrStartAttempt` answers ok: false, the drop
+    // is counted and the analyst throws PolicyRefusal (it passed before only because beginStation
+    // returned null on that conflict); and the reviewer on the exhausted item (no fix running) is
+    // refused by hq's own item_attempts. Neither is the limit FatalError.
     const { n } = await exhausted()
     const auth = issueAuth(n)
-    await expect(run("analyst", context({ auth, sessionId: "wrun_limit3" }).ctx)).resolves.toBe(
-      ANALYSIS,
+    const analyst = await run("analyst", context({ auth, sessionId: "wrun_limit3" }).ctx).catch(
+      (e: unknown) => e,
     )
-    await expect(
-      run("reviewer", context({ auth, sessionId: "wrun_limit3" }).ctx),
-    ).resolves.toMatchObject({ verdict: "approve" })
+    expect((analyst as Error).message.startsWith(POLICY_REFUSAL_PREFIX)).toBe(true)
+    const reviewer = await run("reviewer", context({ auth, sessionId: "wrun_limit3" }).ctx).catch(
+      (e: unknown) => e,
+    )
+    expect((reviewer as Error).message.startsWith(POLICY_REFUSAL_PREFIX)).toBe(true)
+    expect((reviewer as Error).message).not.toBe(attempts.ATTEMPT_LIMIT_MESSAGE)
   })
 })
 
@@ -565,7 +606,7 @@ describe("no hq call in a wrapper body", () => {
 
   /** The names a workflow body may take from `lib/work/attempts.js`: the pure ones and the steps. */
   const ALLOWED_NAMES = new Set([
-    "ATTEMPT_LIMIT_MESSAGE",
+    "attendedOf",
     "beginStation",
     "endStation",
     "failStation",
@@ -641,14 +682,13 @@ describe("no hq call in a wrapper body", () => {
     expect(begin).toBeGreaterThan(-1)
     expect(station).toBeGreaterThan(begin)
     expect(fail).toBeGreaterThan(station)
-    // What follows beginStation up to the station's own try never records a failure, and the limit
-    // error is told by its exact constant, rethrown as it is.
+    // K4 (Phase 5, B2): beginStation is not wrapped at all. What follows it up to the station's own
+    // try catches nothing and records nothing: whatever it throws reaches the orchestrator.
     const around = source.slice(begin, station)
     expect(around).not.toContain("failStation")
-    expect(around).toContain("error.message === ATTEMPT_LIMIT_MESSAGE")
-    expect(around).toMatch(/throw error/)
-    // Two tries: the begin step's own, and the station's.
-    expect(source.match(/\btry\s*\{/g) ?? []).toHaveLength(2)
+    expect(around).not.toMatch(/\bcatch\b|\btry\b|ATTEMPT_LIMIT_MESSAGE|record = null/)
+    // One try: the station's own.
+    expect(source.match(/\btry\s*\{/g) ?? []).toHaveLength(1)
   })
 
   test("the wrapper bodies call no hq method directly (the module imports no HqClient into the tool files)", () => {
