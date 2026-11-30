@@ -118,18 +118,20 @@ describe("the Runner and policy screen", () => {
     expect(app.getByText("no runs yet")).toBeTruthy()
   })
 
-  it("asks for the factory status and the policy once each, and sends nothing but GETs", async () => {
+  it("asks for the factory status, the policy and the autonomy policy once each, and sends only GETs", async () => {
     const hq = createFakeHq()
     const app = await renderApp({ path: "/app/runner", hq })
     await app.findByRole("heading", { name: "Approval rules today" })
+    await app.findByRole("heading", { name: "Autonomy by signal class" })
     // The page and the sidebar share one factory-status query.
     expect(hq.sent.filter((s) => s.path === "/v1/factory/status")).toHaveLength(1)
     expect(hq.sent.filter((s) => s.path === "/v1/policy")).toHaveLength(1)
+    expect(hq.sent.filter((s) => s.path === "/v1/autonomy/policy")).toHaveLength(1)
     expect(hq.sent.every((s) => s.method === "GET")).toBe(true)
-    // Nothing on the page can be clicked into a write: every control is disabled.
-    for (const button of app.getAllByRole("button")) {
-      if (button.closest("main")) expect((button as HTMLButtonElement).disabled).toBe(true)
-    }
+    // K4 (unlisted flip, named assertion): every control used to be disabled. Now the controls are
+    // live, but nothing is dirty, so there is nothing to save or discard, and no write was sent.
+    expect(app.queryByRole("button", { name: "Save changes" })).toBeNull()
+    expect(app.queryByRole("button", { name: "Discard" })).toBeNull()
   })
 
   it("keeps the sidebar's runner card and the page reading one cap", async () => {
@@ -143,11 +145,14 @@ describe("the Runner and policy screen", () => {
     ).toBe("62")
   })
 
-  it("'Pause all agents' appears on no route", async () => {
+  it("'Pause all agents' is on Work and Runner and on none of Digest, Approvals or Readiness", async () => {
+    // K4: Phase 4 asserted it appeared on no route; Task 10 put it on Work (work.test.tsx) and
+    // Task 11 hosts it on Runner, which flips the "/app/runner" entry here to present.
     const ready: Record<string, (app: Awaited<ReturnType<typeof renderApp>>) => Promise<unknown>> =
       {
         "/app/digest": (app) => app.findByRole("heading", { level: 1, name: "Digest" }),
         "/app/approvals": (app) => app.findByRole("heading", { level: 1, name: "Approvals" }),
+        "/app/readiness": (app) => app.findByRole("heading", { level: 1, name: "Readiness" }),
         "/app/runner": (app) => app.findByRole("heading", { name: "Approval rules today" }),
       }
     for (const [path, wait] of Object.entries(ready)) {
@@ -155,8 +160,12 @@ describe("the Runner and policy screen", () => {
       await wait(app)
       // The sidebar loaded too, so this is not a page still waiting on its data.
       await app.findByText("eve · last run 4h ago")
-      expect(document.body.textContent, path).not.toMatch(/pause all agents/i)
-      expect(document.body.textContent, path).not.toMatch(/pause[^a-z]+agents/i)
+      if (path === "/app/runner") {
+        expect(await app.findByRole("button", { name: "Pause all agents" })).toBeTruthy()
+      } else {
+        expect(document.body.textContent, path).not.toMatch(/pause all agents/i)
+        expect(document.body.textContent, path).not.toMatch(/pause[^a-z]+agents/i)
+      }
       app.unmount()
     }
   })

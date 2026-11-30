@@ -14,9 +14,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 import { createHqHarness, type TestPerson } from "../app.test.helpers"
 import * as attemptsModule from "../data/attempts"
+import { pauseAgents, resumeAgents } from "../data/pause"
 import { answerQuestion } from "../data/questions"
 import { resetWork, seedAttempt, seedItem, seedPullRequest } from "../data/work.test.helpers"
-import { agentQuestions, attempts, mergeApprovals, workItemEvents, workItems } from "../db/schema"
+import {
+  agentQuestions,
+  attempts,
+  mergeApprovals,
+  policyAudit,
+  workItemEvents,
+  workItems,
+} from "../db/schema"
 import { createHqOperations } from "./index"
 import { FOUNDER_WORK_OPERATIONS } from "./work-founder"
 
@@ -930,6 +938,44 @@ describe("the founder operations of the work pipeline (real Postgres via PGlite)
       ).toBe("answered")
     })
 
+    it("answer_question in claim mode whose requestAttempt is refused by the policy (agents are paused) records the answer, writes one 'no attempt requested' event with reason forbidden, creates no attempt, answers 403 'Policy: ...' and leaves one action_refused row that survived the rollback", async () => {
+      const item = await seedItem(claim.db, { state: "plan" })
+      const q = await C.openQuestion(item.id)
+      const before = (await claim.db.select().from(attempts)).length
+      await pauseAgents(claim.db, { founderId: claimFounder.userId, now: T0 })
+      let res: Awaited<ReturnType<typeof C.asFounder>>
+      try {
+        res = await C.asFounder(`/v1/questions/${q.id}/answer`, { optionId: "a" })
+      } finally {
+        await resumeAgents(claim.db, { founderId: claimFounder.userId, now: T0 })
+      }
+      expect(res.status).toBe(403)
+      expect(res.body.error.code).toBe("FORBIDDEN")
+      expect(res.body.error.message).toMatch(/^Policy: .*paused/i)
+      const [row] = await claim.db.select().from(agentQuestions).where(eq(agentQuestions.id, q.id))
+      expect(row).toMatchObject({ status: "answered", answeredBy: claimFounder.userId })
+      expect((await claim.db.select().from(attempts)).length).toBe(before)
+      const events = (await C.eventsOf(item.id)).filter((e) => e.kind === "attempt_request_refused")
+      expect(events).toHaveLength(1)
+      expect(events[0]).toMatchObject({
+        actorType: "founder",
+        actorId: claimFounder.userId,
+        reason: "forbidden",
+      })
+      expect(events[0]?.note ?? "").toMatch(/^Policy: /)
+      expect(
+        (await C.eventsOf(item.id)).filter((e) => e.kind === "question_answered"),
+      ).toHaveLength(1)
+      const refused = (
+        await claim.db
+          .select()
+          .from(policyAudit)
+          .where(and(eq(policyAudit.kind, "action_refused"), eq(policyAudit.subject, item.id)))
+      ).filter((r) => r.reason === "paused")
+      expect(refused).toHaveLength(1)
+      expect(refused[0]).toMatchObject({ actorType: "founder", actorId: claimFounder.userId })
+    })
+
     it("answer_question in claim mode never runs requestAttempt inside another transaction", async () => {
       const item = await seedItem(claim.db, { state: "triage" })
       const q = await C.openQuestion(item.id)
@@ -966,7 +1012,10 @@ describe("the founder operations of the work pipeline (real Postgres via PGlite)
         expect(await h.db.select().from(attempts)).toEqual([])
       }
       expect(requestSpy).not.toHaveBeenCalled()
-      // by source: requestAttempt is called from this operation file and from no other
+      // by source: requestAttempt is called from this operation file and from no other, except the
+      // claim branch of requestSetup in data/readiness.ts (A7, Task 7: a founder's setup request asks
+      // for an investigation in claim mode only, on the root db after its own commit; a test in
+      // data/readiness.test.ts proves label mode never reaches it)
       const root = join(__dirname, "..")
       const callers: string[] = []
       const walk = (dir: string) => {
@@ -982,7 +1031,7 @@ describe("the founder operations of the work pipeline (real Postgres via PGlite)
         }
       }
       walk(root)
-      expect(callers.sort()).toEqual(["attempts.ts", "work-founder.ts"])
+      expect(callers.sort()).toEqual(["attempts.ts", "readiness.ts", "work-founder.ts"])
     })
   })
 

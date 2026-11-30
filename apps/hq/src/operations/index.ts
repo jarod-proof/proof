@@ -1,10 +1,13 @@
 import { defineRegistry } from "@proof/api"
 import { z } from "zod"
 
+import { autonomyOperations } from "./autonomy"
 import { digestOperations } from "./digest"
+import { enforceOperations } from "./enforce"
 import { entryOperations } from "./entries"
 import { policyOperations } from "./policy"
 import { proposalOperations } from "./proposals"
+import { readinessOperations } from "./readiness"
 import { runOperations } from "./runs"
 import { defineOperation, type HqDeps } from "./shared"
 import { spendOperations } from "./spend"
@@ -42,10 +45,13 @@ const hq_status = defineOperation({
 export function createHqOperations(deps: HqDeps) {
   return defineRegistry([
     hq_status,
+    ...autonomyOperations(deps),
     ...digestOperations(deps),
+    ...enforceOperations(deps),
     ...entryOperations(deps),
     ...policyOperations(deps),
     ...proposalOperations(deps),
+    ...readinessOperations(deps),
     ...runOperations(deps),
     ...spendOperations(deps),
     ...statusOperations(deps),

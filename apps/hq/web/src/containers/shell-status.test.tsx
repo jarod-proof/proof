@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { createQueryClient } from "../api/query-client"
 import { hqKeys } from "../api/query-keys"
 import { createFakeHq, FakeHqError, fakeViolations, urlOf } from "../test/fake-hq"
-import { factoryStatusFixture, proposalFixture } from "../test/fixtures"
+import { autonomyPolicyFixture, factoryStatusFixture, proposalFixture } from "../test/fixtures"
 import { renderApp } from "../test/render"
 
 type App = Awaited<ReturnType<typeof renderApp>>
@@ -112,6 +112,33 @@ describe("ShellStatus: the live sidebar", () => {
     Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
     await act(() => vi.advanceTimersByTimeAsync(30_000))
     await vi.waitFor(() => expect(statusCalls(hq)).toHaveLength(3))
+  })
+})
+
+describe("ShellStatus: the pause line", () => {
+  it("a paused status shows 'Agents paused' under the runner card", async () => {
+    // hq reads the pause from one place: the policy and the status say the same thing
+    const hq = createFakeHq({
+      autonomy: autonomyPolicyFixture({
+        pause: { paused: true, since: "2026-11-17T11:00:00.000Z", by: "user-1", note: null },
+      }),
+    })
+    const app = await renderApp({ path: "/app/digest", hq })
+    const nav = await app.findByRole("navigation", { name: "Primary" })
+    const line = await app.findByText("Agents paused")
+    const card = await app.findByRole("progressbar", { name: "Eve spend cap left" })
+    expect(line).toBeTruthy()
+    // under the runner card, outside the primary nav, and not a link or a control
+    expect(nav.contains(line)).toBe(false)
+    expect(card.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(line.closest("a, button")).toBeNull()
+  })
+
+  it("a running status shows no such line, and the key is part of what hq sends", async () => {
+    const app = await renderApp({ path: "/app/digest" })
+    await app.findByRole("progressbar", { name: "Eve spend cap left" })
+    expect(app.queryByText("Agents paused")).toBeNull()
+    expect(factoryStatusFixture().autonomy).toEqual({ paused: false })
   })
 })
 

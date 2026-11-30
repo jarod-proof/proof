@@ -5,6 +5,7 @@
 import { and, desc, eq, inArray, isNull } from "drizzle-orm"
 
 import { attempts, mergeApprovals, workItems } from "../db/schema"
+import { guardMergeApproval, recordMergeGate } from "./enforce"
 import { appendEvent } from "./work-events"
 import { currentPullRequest, type Actor, type Tx } from "./work-items"
 
@@ -138,6 +139,17 @@ export async function ensureMergeApproval(tx: Tx, itemId: string, now: Date): Pr
     .onConflictDoNothing()
     .returning({ id: mergeApprovals.id })
   if (!row) return
+  // The merge gate: hq's own verdict for this pull request, from the rows the agent wrote. It is
+  // always a founder's decision here (those rows never qualify for a policy merge); the audit row
+  // records what the gate found, once per pull request and head, and stands or falls with the request.
+  const verdict = await guardMergeApproval(tx, { itemId: item.id, now })
+  await recordMergeGate(tx, {
+    itemId: item.id,
+    pullRequestId: pr.id,
+    headSha: pr.headSha,
+    verdict,
+    now,
+  })
   await appendEvent(tx, {
     itemId: item.id,
     at: now,

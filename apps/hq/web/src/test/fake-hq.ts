@@ -3,19 +3,27 @@ import { z } from "zod"
 import { digestPipelineStrict } from "../../../src/operations/work-schemas"
 import { ENTRY_KINDS } from "../api/schemas"
 import type {
+  AuditEventView,
+  AutonomyPolicyView,
   Digest,
   FactoryStatus,
+  MergeVerdictView,
   Policy,
+  PolicyChangeView,
   Proposal,
+  ReadinessView,
   SessionUser,
   WorkBoard,
   WorkItemDetail,
 } from "../api/schemas"
+import { autonomyRoutes, isAutonomyPath } from "./fake-autonomy"
 import { isWorkPath, workCountsOf, workRoutes } from "./fake-work"
 import {
+  autonomyPolicyFixture,
   digestFixture,
   factoryStatusFixture,
   policyFixture,
+  readinessFixture,
   workBoardFixture,
   workItemsFixture,
 } from "./fixtures"
@@ -51,6 +59,29 @@ export interface FakeHqState {
   workBoard: WorkBoard
   /** Item details by id; a reference `FAC-<n>` resolves by `displayId`. */
   workItems: Record<string, WorkItemDetail>
+  /**
+   * The autonomy policy exactly as `get_autonomy_policy` answers it. A save, a pause and a resume
+   * change it (and `factoryStatus.autonomy`, the policy change log and the audit) together; a fixture
+   * hq's strict shape would refuse, or that disagrees with the status, is a FakeHqError.
+   */
+  autonomy: AutonomyPolicyView
+  /**
+   * A stored policy version that does not read: `get_autonomy_policy` fails closed with hq's 500
+   * naming it, the pause still works from the status, and only a save that names that version twice
+   * (`baseVersion` and `replaceUnreadable`) replaces it. A successful repair clears it.
+   */
+  autonomyUnreadable: { version: number } | null
+  /** What `get_readiness` answers; an attestation, a probe request and a setup change it. */
+  readiness: ReadinessView
+  /** `list_policy_changes`, newest first. */
+  policyChanges: PolicyChangeView[]
+  /** `list_policy_audit`, newest first. */
+  audit: AuditEventView[]
+  /**
+   * `get_merge_verdict` by item id. An item with none gets hq's answer while auto-merge is
+   * undecided (a founder decides, Tier 1, one sentence); once it is decided the fake needs the row.
+   */
+  mergeVerdicts: Record<string, MergeVerdictView>
   /** Dedupe keys by item id: only list_work_items' `dedupeKey` filter reads them. */
   workDedupeKeys: Record<string, string>
   /** Answer the next request with this instead (then it clears): a one-off 5xx, 429, 403 and so on. */
@@ -113,6 +144,8 @@ const factoryStatusStrict = z.strictObject({
       openQuestions: z.number().int().min(0),
     })
     .nullable(),
+  // The kill switch, always sent: hq's own read of it, so it needs no readable policy.
+  autonomy: z.strictObject({ paused: z.boolean() }),
 })
 
 // get_digest's reply, as hq builds it: exactly these keys. `pipeline` is hq's own schema (strict at
@@ -235,17 +268,27 @@ export function urlOf(input: RequestInfo | URL): string {
 export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
   const workBoard = initial.workBoard ?? workBoardFixture()
   const workItems = initial.workItems ?? workItemsFixture()
+  const autonomy = initial.autonomy ?? autonomyPolicyFixture()
   const state: FakeHqState = {
     caller: "founder",
     user: { id: "user-1", email: "founder@example.com", name: "Founder" },
     proposals: [],
     // A fresh hq has no work (factoryStatusFixture); this fake starts with a board, so its counts
     // are the board's, as hq derives them. A test that passes its own factoryStatus keeps it.
-    factoryStatus: factoryStatusFixture({ work: workCountsOf(workBoard, workItems) }),
+    factoryStatus: factoryStatusFixture({
+      work: workCountsOf(workBoard, workItems),
+      autonomy: { paused: autonomy.pause.paused },
+    }),
     digest: digestFixture(),
     policy: policyFixture(),
     workBoard,
     workItems,
+    autonomy,
+    autonomyUnreadable: null,
+    readiness: readinessFixture(),
+    policyChanges: [],
+    audit: [],
+    mergeVerdicts: {},
     workDedupeKeys: {},
     nextError: null,
     password: FAKE_PASSWORD,
@@ -274,6 +317,23 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     },
   })
   work.strict(false)
+  const autonomyApi = autonomyRoutes({
+    state,
+    json,
+    appError,
+    fail: (message, record) => {
+      const error = new FakeHqError(message)
+      if (record) fakeViolations.push(error)
+      throw error
+    },
+    // A readiness setup makes a work item as a founder's own request does: through the work fake.
+    createItem: (body) => {
+      const route = work.match("POST", "/v1/work-items")
+      if (!route) throw new FakeHqError("the work fake has no create route")
+      return route.run(new URLSearchParams(), body)
+    },
+  })
+  autonomyApi.strict(false)
 
   /**
    * An Origin from another site. An absent one passes on purpose: the fake stands in for the
@@ -424,9 +484,19 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     }
     const read = method === "GET" ? reads[path] : undefined
     const isDecision = method === "POST" && decision !== null
-    const workRoute = work.match(method, path)
+    const autonomyRoute = autonomyApi.match(method, path)
+    const workRoute = autonomyRoute ? null : work.match(method, path)
     // An unknown path or method is a 404 before anything asks who is calling.
-    if (!read && !isDecision && !workRoute) {
+    if (!read && !isDecision && !workRoute && !autonomyRoute) {
+      // The agent's own autonomy and readiness operations (check_attempt_start,
+      // record_readiness_result) have no client method: calling one is a bug in the app too.
+      if (isAutonomyPath(path)) {
+        fakeViolations.push(
+          new FakeHqError(
+            `the app called ${method} ${path}, an autonomy or readiness path the fake has no route for`,
+          ),
+        )
+      }
       // The app has no business calling a work path hq (or this fake) has no route for: a screen
       // that does is a bug, so it is recorded (test/setup.ts fails the test).
       if (isWorkPath(path)) {
@@ -465,6 +535,7 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
       if (body === undefined) return appError(400, "BAD_REQUEST", "Body must be JSON")
       if (!isRecord(body)) return appError(400, "BAD_REQUEST", "Body must be a JSON object")
     }
+    if (autonomyRoute) return autonomyRoute.run(search, body as Record<string, unknown>)
     if (workRoute) return workRoute.run(search, body as Record<string, unknown>)
     if (read) return read()
     return decide(decodeURIComponent(decision?.[1] ?? ""), body as Record<string, unknown>)

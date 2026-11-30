@@ -57,6 +57,20 @@
       "when": 1795498411231,
       "tag": "0007_work_events_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1795587180525,
+      "tag": "0008_autonomy_and_readiness",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795587187194,
+      "tag": "0009_policy_append_only",
+      "breakpoints": true
     }
   ]
 }

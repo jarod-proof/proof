@@ -127,6 +127,16 @@ const git = (...parts: readonly string[]): string =>
 export const rewriteGuard = (path: string): string =>
   `for scope in --local --worktree --global --system; do if ${GIT_BINARY} -C ${shellQuote(path)} config "$scope" --includes --get-regexp '^url\\.' >/dev/null 2>&1; then echo 'A git URL rewrite (url.<base>.insteadOf) is configured in this sandbox. Remove it and run the command again.' >&2; exit 1; fi; done`
 
+/**
+ * Lists the paths a branch changes against the default branch, as the clone sees them (advisory:
+ * the model controls this sandbox, so the check from outside is the control, `push-check.ts`).
+ *
+ * @param base - The default branch's name, from GitHub.
+ * @param branch - The branch about to be pushed, named in full: never `HEAD`.
+ */
+export const diffNamesCommand = (base: string, branch: string): string =>
+  git("diff", "--name-only", shellQuote(`origin/${base}...refs/heads/${branch}`))
+
 /** Prints the name of the branch checked out in the station's clone. */
 export const CURRENT_BRANCH_COMMAND = git("symbolic-ref", "--short", "HEAD")
 

@@ -2,6 +2,7 @@
 import { expectNoA11yViolations } from "@proof/ui/a11y"
 import { act, type RenderResult, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
+import type { ReactNode } from "react"
 import { describe, expect, it, vi } from "vitest"
 
 import type { AttemptView, WorkItemDetail } from "../api/schemas"
@@ -45,6 +46,7 @@ async function show(
     issueUrl?: string | null
     approvedBy?: string | null
     transcript?: Parameters<typeof ItemPage>[0]["transcript"]
+    gateNote?: ReactNode
   } = {},
 ) {
   const actions = actionsOf(options.actions)
@@ -56,6 +58,7 @@ async function show(
       dispatch={options.dispatch === undefined ? "label" : options.dispatch}
       issueUrl={options.issueUrl ?? null}
       approvedBy={options.approvedBy ?? null}
+      gateNote={options.gateNote}
     />,
   )
   return { view, actions, user: userEvent.setup() }
@@ -913,5 +916,19 @@ describe("ItemPage quality", () => {
     })
     await act(async () => {})
     await expectNoA11yViolations(view.container.innerHTML)
+  })
+  describe("the gate note slot", () => {
+    it("is passed to the pull request panel and shown with it; an item with no pull request shows none", async () => {
+      const withPr = await show(workItemFixture(), { gateNote: <p>GATE NOTE</p> })
+      expect(withPr.view.getByText("GATE NOTE")).toBeTruthy()
+      withPr.view.unmount()
+      const noPr = await show(triageItemFixture(), { gateNote: <p>GATE NOTE</p> })
+      expect(noPr.view.queryByText("GATE NOTE")).toBeNull()
+    })
+
+    it("an item page without the slot reads as it did", async () => {
+      const { view } = await show(workItemFixture())
+      expect(view.queryByText(/A founder merges this/)).toBeNull()
+    })
   })
 })

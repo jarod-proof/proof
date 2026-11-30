@@ -13,4 +13,13 @@ export const hqKeys = {
   workBoard: () => ["work", "board"] as const,
   workItems: (query?: string) => ["work", "items", query ?? ""] as const,
   workItem: (ref: string) => ["work", "item", ref] as const,
+  // Every autonomy key sits under ["autonomy"], so one invalidation refreshes the policy, its log,
+  // the audit and the merge verdicts; readiness has its own prefix.
+  autonomy: () => ["autonomy"] as const,
+  autonomyPolicy: (repo?: string) => ["autonomy", "policy", repo ?? ""] as const,
+  policyChanges: () => ["autonomy", "changes"] as const,
+  policyAudit: () => ["autonomy", "audit"] as const,
+  mergeVerdict: (itemId: string) => ["autonomy", "merge-verdict", itemId] as const,
+  readiness: (repo?: string) =>
+    (repo === undefined ? ["readiness"] : ["readiness", repo]) as readonly string[],
 }

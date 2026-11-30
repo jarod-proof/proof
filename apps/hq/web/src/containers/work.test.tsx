@@ -5,7 +5,13 @@ import { describe, expect, it } from "vitest"
 
 import type { WorkBoard, WorkItemSummary } from "../api/schemas"
 import { createFakeHq, type FakeHq } from "../test/fake-hq"
-import { WORK_HEAD_SHA, WORK_IDS, workBoardFixture, workSummaryFixture } from "../test/fixtures"
+import {
+  autonomyPolicyFixture,
+  WORK_HEAD_SHA,
+  WORK_IDS,
+  workBoardFixture,
+  workSummaryFixture,
+} from "../test/fixtures"
 import { renderApp } from "../test/render"
 
 type App = Awaited<ReturnType<typeof renderApp>>
@@ -706,12 +712,31 @@ describe("the Work board", () => {
     expect(other.queryByRole("heading", { level: 1, name: "Work" })).toBeNull()
   })
 
-  it("'Pause all agents' appears nowhere and 'Autopilot off' is present, 'Autopilot on' nowhere", async () => {
+  it("the header shows the pill and Pause all agents, and 'Pause all agents' appears on Work and Runner and nowhere else", async () => {
     const app = await renderApp({ path: "/app/work" })
     await app.findByRole("heading", { level: 1, name: "Work" })
-    expect(app.container.textContent).not.toMatch(/pause all/i)
-    expect(app.container.textContent).toContain("Autopilot off")
+    expect(await app.findByRole("button", { name: "Pause all agents" })).toBeTruthy()
+    const pill = app.getByText("Autopilot off")
+    expect(pill.closest("[title]")?.getAttribute("title")).toBe(
+      autonomyPolicyFixture().autopilot.reason,
+    )
     expect(app.container.textContent).not.toMatch(/Autopilot on/i)
+    app.unmount()
+    // Every other screen but Runner has no pause control; Runner hosts it in Task 11 (that half is
+    // asserted there, and the Phase 4 absence test it replaces is runner.test.tsx's).
+    const others: Record<string, (app: Awaited<ReturnType<typeof renderApp>>) => Promise<unknown>> =
+      {
+        "/app/digest": (a) => a.findByRole("heading", { level: 1, name: "Digest" }),
+        "/app/approvals": (a) => a.findByRole("heading", { level: 1, name: "Approvals" }),
+        "/app/readiness": (a) => a.findByRole("heading", { level: 1, name: "Readiness" }),
+      }
+    for (const [path, wait] of Object.entries(others)) {
+      const other = await renderApp({ path })
+      await wait(other)
+      await other.findByText("eve · last run 4h ago")
+      expect(document.body.textContent, path).not.toMatch(/pause all agents/i)
+      other.unmount()
+    }
   })
 
   it("no write is sent on load, focus, visibility or retry", async () => {

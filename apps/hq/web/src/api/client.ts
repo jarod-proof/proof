@@ -5,6 +5,11 @@ import {
   type AttemptKind,
   type AttemptView,
   attemptViewSchema,
+  type AutonomyPolicyView,
+  attestedReplySchema,
+  auditPageSchema,
+  type AuditEventView,
+  autonomyPolicySchema,
   createdWorkItemSchema,
   type Decision,
   decisionSchema,
@@ -12,21 +17,35 @@ import {
   digestSchema,
   type FactoryStatus,
   factoryStatusSchema,
+  type MergeVerdictView,
   mergeApprovalReplySchema,
+  mergeVerdictSchema,
+  pauseReplySchema,
+  type PolicyChangeView,
+  policyChangesPageSchema,
   type Policy,
   policySchema,
   type Proposal,
   type ProposalStatus,
+  probeRequestedReplySchema,
   proposalsPageSchema,
   type QuestionView,
   questionViewSchema,
+  type ReadinessView,
+  readinessSchema,
+  resumeReplySchema,
   retryReplySchema,
   revertReplySchema,
+  savedPolicyReplySchema,
   type SessionUser,
   sessionReplySchema,
+  type SetupReply,
+  setupReplySchema,
   statusSchema,
   stateReplySchema,
   stoppedReplySchema,
+  type ViolationView,
+  validationReplySchema,
   type WorkBoard,
   type WorkItemDetail,
   type WorkItemsPage,
@@ -97,6 +116,49 @@ export interface HqClient {
   reopenWorkItem(input: { itemId: string; note?: string }): Promise<{ state: WorkState }>
   retryWorkItem(input: { itemId: string; note: string }): Promise<{ attemptLimit: number }>
   requestRevert(input: { itemId: string; note?: string }): Promise<{ state: "reopened" }>
+
+  // The autonomy policy and the kill switch. Reads are GETs (the validation is a POST that writes
+  // nothing); every write is a founder's, sent once per call and never retried by this client.
+  /** GET /v1/autonomy/policy; `repo` asks for that repo's unlocks. */
+  getAutonomyPolicy(input?: { repo?: string }): Promise<AutonomyPolicyView>
+  /** POST /v1/autonomy/policy/validation: judges a policy exactly as a save would; writes nothing. */
+  validateAutonomyPolicy(policy: unknown): Promise<{ ok: boolean; violations: ViolationView[] }>
+  /** POST /v1/autonomy/policy: `bad-request` with hq's refusal, `conflict` on a stale `baseVersion`. */
+  updateAutonomyPolicy(input: {
+    baseVersion: number
+    policy: unknown
+    note?: string
+    replaceUnreadable?: number
+  }): Promise<{ version: number; changes: { path: string; before?: unknown; after?: unknown }[] }>
+  listPolicyChanges(input?: {
+    cursor?: string
+    limit?: number
+  }): Promise<{ changes: PolicyChangeView[]; nextCursor: string | null }>
+  listPolicyAudit(input?: {
+    kind?: string
+    cursor?: string
+    limit?: number
+  }): Promise<{ events: AuditEventView[]; nextCursor: string | null }>
+  /** POST /v1/autonomy/pause: idempotent; `changed` is false when agents were already paused. */
+  pauseAgents(note?: string): Promise<{ paused: true; since: string; by: string; changed: boolean }>
+  /** POST /v1/autonomy/resume. */
+  resumeAgents(note?: string): Promise<{ paused: false; changed: boolean }>
+  /** GET /v1/work-items/:itemId/merge-verdict; `itemId` is the uuid or `FAC-<n>`. */
+  getMergeVerdict(itemId: string): Promise<MergeVerdictView>
+
+  // Readiness: the reads are GETs, the three founder writes are one POST each.
+  getReadiness(input?: { repo?: string }): Promise<ReadinessView>
+  attestReadinessCheck(input: {
+    repo: string
+    checkId: string
+    note: string
+  }): Promise<{ expiresAt: string }>
+  requestReadinessProbe(repo: string): Promise<{ requestedAt: string }>
+  requestReadinessSetup(input: {
+    repo: string
+    checkId: string
+    journeyId?: string
+  }): Promise<SetupReply>
 }
 
 interface Call {
@@ -215,5 +277,58 @@ export function createHqClient(opts: { baseUrl?: string; fetch?: typeof fetch } 
       get(retryReplySchema, { method: "POST", path: `${itemPath(itemId)}/retry`, body }),
     requestRevert: ({ itemId, ...body }) =>
       get(revertReplySchema, { method: "POST", path: `${itemPath(itemId)}/revert-request`, body }),
+    getAutonomyPolicy: (input = {}) =>
+      get(autonomyPolicySchema, {
+        method: "GET",
+        path: "/v1/autonomy/policy",
+        query: { repo: input.repo },
+      }),
+    validateAutonomyPolicy: (policy) =>
+      get(validationReplySchema, {
+        method: "POST",
+        path: "/v1/autonomy/policy/validation",
+        body: { policy },
+      }),
+    updateAutonomyPolicy: (input) =>
+      get(savedPolicyReplySchema, { method: "POST", path: "/v1/autonomy/policy", body: input }),
+    // Fixed key order: the same request always has the same url.
+    listPolicyChanges: (input = {}) =>
+      get(policyChangesPageSchema, {
+        method: "GET",
+        path: "/v1/autonomy/policy/changes",
+        query: { cursor: input.cursor, limit: input.limit },
+      }),
+    listPolicyAudit: (input = {}) =>
+      get(auditPageSchema, {
+        method: "GET",
+        path: "/v1/autonomy/audit",
+        query: { kind: input.kind, cursor: input.cursor, limit: input.limit },
+      }),
+    pauseAgents: (note) =>
+      get(pauseReplySchema, {
+        method: "POST",
+        path: "/v1/autonomy/pause",
+        body: note === undefined ? {} : { note },
+      }),
+    resumeAgents: (note) =>
+      get(resumeReplySchema, {
+        method: "POST",
+        path: "/v1/autonomy/resume",
+        body: note === undefined ? {} : { note },
+      }),
+    getMergeVerdict: (itemId) =>
+      get(mergeVerdictSchema, { method: "GET", path: `${itemPath(itemId)}/merge-verdict` }),
+    getReadiness: (input = {}) =>
+      get(readinessSchema, { method: "GET", path: "/v1/readiness", query: { repo: input.repo } }),
+    attestReadinessCheck: (input) =>
+      get(attestedReplySchema, { method: "POST", path: "/v1/readiness/attestations", body: input }),
+    requestReadinessProbe: (repo) =>
+      get(probeRequestedReplySchema, {
+        method: "POST",
+        path: "/v1/readiness/probe-requests",
+        body: { repo },
+      }),
+    requestReadinessSetup: (input) =>
+      get(setupReplySchema, { method: "POST", path: "/v1/readiness/setups", body: input }),
   }
 }

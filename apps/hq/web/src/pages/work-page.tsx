@@ -2,7 +2,7 @@ import { Button } from "@proof/ui/components/ui/button"
 import { Input } from "@proof/ui/components/ui/input"
 import { Label } from "@proof/ui/components/ui/label"
 import { Textarea } from "@proof/ui/components/ui/textarea"
-import { type FormEvent, useId, useState } from "react"
+import { type FormEvent, type ReactNode, useId, useState } from "react"
 
 import type { HqError } from "../api/errors"
 import type { NeedsYou, WorkBoard, WorkItemSummary } from "../api/schemas"
@@ -33,6 +33,10 @@ export interface WorkPageProps {
   /** What the last write did, in one line (hq's refusal is on its card instead). */
   notice: string | null
   actions: NeedsYouActions
+  /** The header's autopilot pill (hq's own answer); omitted: the static pill of the board alone. */
+  autopilot?: ReactNode
+  /** The kill switch, in the header; omitted: none. */
+  pauseControl?: ReactNode
 }
 
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/
@@ -204,6 +208,8 @@ export function WorkPage({
   created,
   notice,
   actions,
+  autopilot,
+  pauseControl,
 }: WorkPageProps) {
   // The form is open from the click until an item is created (`created` changes).
   const [openedAt, setOpenedAt] = useState<{ created: string | null } | null>(null)
@@ -228,13 +234,16 @@ export function WorkPage({
               value={query}
               onChange={(event) => onQuery(event.target.value)}
             />
-            <span
-              title="Agents start work only when a founder asks. Policy arrives in Phase 5."
-              className="inline-flex min-h-touch items-center gap-2 rounded-control border border-border bg-muted px-3.5 text-sm text-muted-foreground"
-            >
-              <span aria-hidden="true" className="size-2 rounded-full bg-faint" />
-              Autopilot off
-            </span>
+            {autopilot ?? (
+              <span
+                title="Agents start work only when a founder asks. Policy arrives in Phase 5."
+                className="inline-flex min-h-touch items-center gap-2 rounded-control border border-border bg-muted px-3.5 text-sm text-muted-foreground"
+              >
+                <span aria-hidden="true" className="size-2 rounded-full bg-faint" />
+                Autopilot off
+              </span>
+            )}
+            {pauseControl}
             <Button
               type="button"
               className="min-h-touch px-4"

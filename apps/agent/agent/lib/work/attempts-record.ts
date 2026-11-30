@@ -13,6 +13,7 @@ import {
   type AskCall,
   type AskResult,
   contractFor,
+  type ItemLookup,
   kindOf,
   runningAttemptOf,
   type StationCall,
@@ -44,31 +45,38 @@ export function stepHq(): HqClient | null {
   return createHqClient({ baseUrl, apiKey })
 }
 
-/** The item a session is working on, or null: nothing to record. Reads through `recordSafely`. */
+/**
+ * The item a session is working on, told three ways: found, none (an empty list: nothing records
+ * this item yet) and failed (hq could not be asked). `recordSafely` is unchanged: its closure never
+ * returns null, so the null it returns can only mean a failed call (logged and counted there).
+ * No subject is `none` with no call.
+ */
 export async function findItem(
   hq: HqClient,
   call: Pick<StationCall, "subject">,
-): Promise<string | null> {
+): Promise<ItemLookup> {
   const { subject } = call
   if (subject === null) {
-    return null
+    return { kind: "none" }
   }
   const repo = FACTORY_REPO.toLowerCase()
-  const found = await recordSafely("find_work_item", async () => {
+  const found = await recordSafely("find_work_item", async (): Promise<ItemLookup> => {
+    let itemRef: string | undefined
     if (subject.kind === "issue") {
       const { items } = await hq.listWorkItems({
         dedupeKey: `github-issue:${repo}#${subject.issueNumber}`,
       })
-      return items[0]?.id ?? null
-    }
-    if (subject.kind === "ci_fix") {
+      itemRef = items[0]?.id
+    } else if (subject.kind === "ci_fix") {
       const { items } = await hq.listWorkItems({ pullRequestNumber: subject.pullNumber, repo })
-      return items[0]?.id ?? null
+      itemRef = items[0]?.id
+    } else {
+      const attempts = await hq.listAttempts({ externalRef: subject.ticketId })
+      itemRef = attempts[0]?.itemId
     }
-    const attempts = await hq.listAttempts({ externalRef: subject.ticketId })
-    return attempts[0]?.itemId ?? null
+    return itemRef === undefined ? { kind: "none" } : { kind: "found", itemRef }
   })
-  return found
+  return found ?? { kind: "failed" }
 }
 
 /** The recorded attempt, read fresh; null when hq cannot say. */
@@ -266,10 +274,11 @@ const sameOptions = (
  * throws; every hq call goes through `recordSafely`.
  */
 export async function recordAsk(hq: HqClient, call: AskCall): Promise<AskResult> {
-  const itemId = await findItem(hq, call)
-  if (itemId === null) {
+  const lookup = await findItem(hq, call)
+  if (lookup.kind !== "found") {
     return { recorded: false }
   }
+  const itemId = lookup.itemRef
   const detail = await recordSafely("get_work_item", () => hq.getWorkItem({ itemId }))
   const running = detail === null ? null : runningAttemptOf(detail, call)
   const prompt = storable(call.prompt, ASK_CAPS.prompt)

@@ -29,6 +29,7 @@ describe("Sidebar", () => {
       "/app/digest",
       "/app/work",
       "/app/approvals",
+      "/app/readiness",
       "/app/runner",
     ])
     const current = nav.querySelectorAll('[aria-current="page"]')

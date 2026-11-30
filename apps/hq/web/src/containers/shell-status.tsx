@@ -44,7 +44,14 @@ export function ShellStatus({
       items={NAV_ITEMS}
       activeKey={activeKey}
       badges={{ pendingProposals: approvalsBadge(status.data) }}
-      runner={<RunnerCard status={status.data} state={state} />}
+      runner={
+        <>
+          <RunnerCard status={status.data} state={state} />
+          {status.data?.autonomy.paused ? (
+            <p className="m-0 px-1 pt-1.5 text-xs font-medium text-destructive">Agents paused</p>
+          ) : null}
+        </>
+      }
       account={account}
     />
   )

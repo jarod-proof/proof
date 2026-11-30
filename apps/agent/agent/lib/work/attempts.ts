@@ -1,4 +1,7 @@
 import { FatalError } from "eve/workflow"
+import type { HqClient } from "../hq/client.js"
+import { assertStationMayRun, PolicyRefusal, resolveStationItem } from "../policy/gate.js"
+import { offlineMode } from "../offline/mode.js"
 import {
   adoptOrStartAttempt,
   ATTEMPT_LIMIT_MESSAGE,
@@ -24,7 +27,10 @@ export {
   type AskResult,
   type AttemptSubject,
   adoptOrStartAttempt,
+  attendedOf,
   contractFor,
+  type ItemLookup,
+  POLICY_REFUSAL_PREFIX,
   type Station,
   type StationCall,
   type StationRecord,
@@ -51,8 +57,9 @@ export {
  *
  * What eve does with a step's throw (probe P4, `decisions/p4-workflow-steps.md`):
  * - a `FatalError` from `eve/workflow` is never retried and reaches the orchestrator as a tool
- *   error with its exact message. {@link beginStation} throws one, and only one: the attempt limit
- *   (`ATTEMPT_LIMIT_MESSAGE`).
+ *   error with its exact message. {@link beginStation} throws two kinds: the attempt limit
+ *   (`ATTEMPT_LIMIT_MESSAGE`) and `PolicyRefusal` (`lib/policy/gate.ts`, its message starts
+ *   `POLICY_REFUSAL_PREFIX`).
  * - a plain `Error` is retried three times and then surfaces wrapped in a `FatalError` whose
  *   message starts `Step "<id>" failed after 3 retries: `. A `try/catch` in a workflow body sees
  *   BOTH as a `FatalError`, so it cannot tell them apart by class; the prefix is the only
@@ -60,9 +67,14 @@ export {
  *   logged as `work_record_dropped` and counted ({@link recordSafely}), because a retried step
  *   must never fail a build and a step that swallows its errors is never retried.
  *
- * Unrecorded fall-through: with hq unreachable, the environment unset, no item for the session or
- * a refusal, a step records nothing and the station runs as before. The one exception is the
- * attempt limit, which hq's own item read (a successful one) can answer.
+ * The gate (Phase 5): `beginStation` is where the policy is asked, BEFORE any station work, and it
+ * fails CLOSED. hq that cannot be asked or says no, an unconfigured hq (except under
+ * `offlineMode()`), an unattended analyst or implementer whose work item cannot be found, and an
+ * attempt that cannot be reserved (hq unreachable, another session's running attempt, a conflict,
+ * an error) are each a `PolicyRefusal`: a station never runs unrecorded because something failed.
+ * Only a `null` RETURN runs a station unrecorded: an attended session (a person's: a trusted
+ * mention or a Slack person) that has no item and passed pause and the day's count, and the
+ * reviewer when its attempt cannot be recorded. The wrappers rethrow everything else.
  *
  * The run id (`defineState` of the spend hook) cannot be read from a body or a step (P4 (e)), so
  * `runId` is never sent and an attempt's cost reads "Not reported".
@@ -75,39 +87,71 @@ export {
  */
 
 /**
- * Finds the session's item and starts or adopts the station's attempt. A step.
+ * Asks the policy, then finds the session's item and starts or adopts the station's attempt. A
+ * step.
+ *
+ * @remarks
+ * The pinned order: (1) `withLimit`; (2) the hq client, built before the subject check, so an
+ * attended session is gated too; (3) no client is a refusal for every station, except under
+ * `offlineMode()` (scripted runs and evals), where Phase 4's quiet null stays; (4) the item lookup,
+ * three-way; (5) `resolveStationItem`; (6) the implementer's limit read, whose own `FatalError` comes
+ * BEFORE the gate so the limit message is never a refusal; (7) `assertStationMayRun`; (8) no item
+ * after the gate passed returns null (an attended session leaves no attempt row); (9) adopt or start,
+ * the attempt being the reservation (hq refuses a start over its budgets under its start lock, so
+ * two sessions cannot both take the day's last attempt). Steps 2 to 7, and 9 for the analyst and the
+ * implementer, convert anything that is not already a `FatalError` into a `PolicyRefusal`: a
+ * TypeError in the gate path must never reach the recorder's drop-and-null branch.
  *
  * @returns The record the other steps take, or null: nothing is recorded and the station runs.
  * @throws FatalError(ATTEMPT_LIMIT_MESSAGE) when the implementer's read of the item succeeded, its
- * fix attempts of this cycle have reached the stored limit and none is adoptable. It is thrown
- * outside `recordSafely` (which never rethrows) and never decided from an error message; eve does
- * not retry it and the orchestrator sees it as a tool error.
+ * fix attempts of this cycle have reached the stored limit and none is adoptable.
+ * @throws PolicyRefusal when the policy says no, hq cannot be asked, the item of an unattended
+ * analyst or implementer cannot be found, or the attempt cannot be reserved.
  */
 export async function beginStation(given: StationCall): Promise<StationRecord | null> {
   "use step"
+  // The wrappers send no limit (a body imports no constants): the step applies the agent's own.
+  const call = withLimit(given)
+  const reserves = call.station !== "reviewer"
+  let hq: HqClient
+  let itemRef: string
   try {
     await traceToProbe("attempt-step", {
       step: "beginStation",
-      station: given.station,
-      callId: given.callId,
+      station: call.station,
+      callId: call.callId,
     })
-    // The wrappers send no limit (a body imports no constants): the step applies the agent's own.
-    const call = withLimit(given)
-    const hq = call.subject === null ? null : stepHq()
-    if (hq === null) {
-      return null
+    const client = stepHq()
+    if (client === null) {
+      if (offlineMode()) {
+        return null
+      }
+      throw new PolicyRefusal(
+        "hq is not configured (HQ_BASE_URL and HQ_AGENT_API_KEY), so no station may run; stop and say so",
+      )
     }
-    const itemId = await findItem(hq, call)
-    if (itemId === null) {
-      return null
-    }
-    if (call.station === "implementer") {
-      const detail = await recordSafely("get_work_item", () => hq.getWorkItem({ itemId }))
+    hq = client
+    const lookup = await findItem(hq, call)
+    const resolved = resolveStationItem(lookup, call)
+    if (resolved !== null && call.station === "implementer") {
+      const detail = await recordSafely("get_work_item", () => hq.getWorkItem({ itemId: resolved }))
       if (detail !== null && limitReached(detail, call)) {
         throw new FatalError(ATTEMPT_LIMIT_MESSAGE)
       }
     }
-    const result = await adoptOrStartAttempt(hq, call, itemId)
+    await assertStationMayRun(hq, resolved, call.station, stationKey(call))
+    if (resolved === null) {
+      return null
+    }
+    itemRef = resolved
+  } catch (error) {
+    if (error instanceof FatalError) {
+      throw error
+    }
+    throw new PolicyRefusal("hq could not be asked; stop and say so")
+  }
+  try {
+    const result = await adoptOrStartAttempt(hq, call, itemRef)
     if (!result.ok) {
       recordDropped(
         "begin_station",
@@ -117,10 +161,15 @@ export async function beginStation(given: StationCall): Promise<StationRecord | 
             ? "unavailable"
             : "rejected",
       )
+      if (reserves) {
+        throw new PolicyRefusal(
+          `this ${call.station}'s attempt could not be reserved in hq (${result.reason.replaceAll("_", " ")}), so nothing was run; stop and say so`,
+        )
+      }
       return null
     }
     return {
-      itemId,
+      itemId: itemRef,
       attemptId: result.attemptId,
       kind: kindOf(call.station),
       key: stationKey(call),
@@ -129,9 +178,10 @@ export async function beginStation(given: StationCall): Promise<StationRecord | 
     if (error instanceof FatalError) {
       throw error
     }
-    // Anything else (a bad payload, a TypeError) must not be retried by eve three times and then
-    // stop the station: the build runs unrecorded.
     recordDropped("begin_station", "unavailable")
+    if (reserves) {
+      throw new PolicyRefusal("hq could not be asked; stop and say so")
+    }
     return null
   }
 }

@@ -20,6 +20,7 @@ import {
 } from "#lib/trust.js"
 import { approvalContext, ghCommand, outcome } from "../helpers.js"
 import { stubGitHubApp } from "./support/github-app.js"
+import { hqAllowsStarts } from "./support/hq-wire.js"
 
 /**
  * The dispatch hooks decide, on the signed webhook, whether a GitHub event
@@ -108,7 +109,9 @@ const can = (auth: unknown, ...args: string[]) =>
 
 beforeEach(() => {
   vi.stubEnv("FACTORY_BOT_NAME", "foreman")
-  vi.stubGlobal("fetch", offline)
+  // The dispatching hooks ask hq first (and fail closed): here hq says yes, and anything else the
+  // hooks send is the network, which fails the test.
+  hqAllowsStarts(offline)
 })
 
 afterEach(() => {

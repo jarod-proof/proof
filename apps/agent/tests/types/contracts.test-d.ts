@@ -117,8 +117,10 @@ describe("gh allowlist contracts", () => {
     expectTypeOf<keyof Parsed>().toEqualTypeOf<"ok">()
   })
 
-  test("a token lease is for reading, triage, or pushing, and nothing else", () => {
-    expectTypeOf<TokenScope>().toEqualTypeOf<"repo-read" | "repo-triage" | "repo-push">()
+  test("a token lease is for reading, triage, pushing or probing readiness, and nothing else", () => {
+    expectTypeOf<TokenScope>().toEqualTypeOf<
+      "repo-read" | "repo-triage" | "repo-push" | "repo-probe"
+    >()
   })
 
   test("a gh runner maps an argv to an exit code and both output streams", () => {
@@ -285,7 +287,7 @@ describe("shell command contracts", () => {
     type Options = Parameters<typeof bashTool>[0]
     expectTypeOf<Options["role"]>().toEqualTypeOf<ShellRole>()
     expectTypeOf<Options["environment"]>().not.toBeAny()
-    expectTypeOf<OptionalKeys<Options>>().toEqualTypeOf<"lease" | "shell">()
+    expectTypeOf<OptionalKeys<Options>>().toEqualTypeOf<"lease" | "push" | "shell">()
     expectTypeOf<Exclude<keyof Options, OptionalKeys<Options>>>().toEqualTypeOf<
       "environment" | "role"
     >()

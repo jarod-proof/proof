@@ -51,7 +51,7 @@ import { log } from "../log.js"
  */
 
 /** What a leased token is for. */
-export type TokenScope = "repo-read" | "repo-triage" | "repo-push"
+export type TokenScope = "repo-read" | "repo-triage" | "repo-push" | "repo-probe"
 
 interface ScopePermissions {
   /** Requested when the installation grants them; dropped when it doesn't. */
@@ -73,8 +73,14 @@ const CI_READS = ["actions:read", "checks:read", "statuses:read"] as const
  *   workflow files unless {@link WORKFLOW_CHANGES_ENV} is set: a pushed
  *   workflow runs with the repository's secrets, so that permission is
  *   something a deployer turns on, not something a branch push comes with.
+ * - `repo-probe`: the readiness probes, which only read repository files and
+ *   workflow runs (`lib/readiness/github.ts`, the one place that leases it).
+ *   Read permissions only, minted strict: file contents (required) and workflow
+ *   runs (optional). Nothing the probes do needs more, and the factory App holds
+ *   no Deployments grant, which a request naming it would be refused for.
  */
 export const TOKEN_SCOPES: Readonly<Record<TokenScope, ScopePermissions>> = {
+  "repo-probe": { optional: ["actions:read"], required: ["contents:read"] },
   "repo-push": { optional: [], required: ["contents:write"] },
   "repo-read": {
     optional: CI_READS,

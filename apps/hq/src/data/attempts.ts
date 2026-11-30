@@ -9,6 +9,7 @@ import { AppError } from "@proof/errors"
 import { and, asc, eq, inArray, lte, sql } from "drizzle-orm"
 
 import { attempts, workItems } from "../db/schema"
+import type { FounderDecisions } from "../policy/types"
 import {
   ATTEMPT_LEASE_MINUTES,
   ATTEMPT_LIMIT_MAX,
@@ -29,6 +30,14 @@ import {
   type WorkState,
 } from "../work/machine"
 import { type FinishAttemptInput, HEAD_SHA_PATTERN, REVIEWER_VERDICTS } from "../work/types"
+import {
+  clampedAttemptLimit,
+  guardAttemptStart,
+  guardSetupPaths,
+  lockAttemptStart,
+  policyForClamp,
+  withRefusalAudit,
+} from "./enforce"
 import { ensureMergeApproval } from "./merge-approvals"
 import { appendEvent } from "./work-events"
 import {
@@ -57,6 +66,9 @@ export {
 /** What a start or request may carry where an operation sends none. */
 export const REQUEST_ORIGINS = ["founder_request", "policy_dispatch"] as const
 export type RequestOrigin = (typeof REQUEST_ORIGINS)[number]
+
+/** The name the policy's own requests carry: `requested_by` is `policy:<version>`. */
+export const POLICY_REQUESTER_PREFIX = "policy:"
 
 const FINISH_RESULTS = ["investigated", "approved", "rejected", "failed", "needs_answer"] as const
 
@@ -203,6 +215,8 @@ export async function requestAttempt(
     origin: RequestOrigin
     founderId: string
     now: Date
+    /** What the founders decided; the policy's dispatch reads it. Unset, nothing is decided. */
+    decisions?: FounderDecisions
   },
 ): Promise<AttemptRow> {
   if (!(REQUEST_ORIGINS as readonly unknown[]).includes(input.origin)) {
@@ -210,40 +224,57 @@ export async function requestAttempt(
   }
   const kind = checkKind(input.kind)
   const founderId = checkText("founderId", input.founderId, { max: 200 })
+  // `policy:<version>` is the policy's own name: a founder's request never carries it, so a
+  // founder-requested attempt can always be told from one the policy asked for (`fix_needs_founder`).
+  if (input.origin !== "policy_dispatch" && founderId.startsWith(POLICY_REQUESTER_PREFIX)) {
+    throw new AppError("FORBIDDEN", "A founder's request cannot carry the policy's name", {
+      context: { field: "founderId" },
+    })
+  }
   const instructions = checkNote("instructions", input.instructions)?.trim() || null
   const { now } = input
-  return db.transaction(async (tx) => {
-    const item = await lockItem(tx, input.itemId)
-    stateMove(item, kind)
-    await assertNoActive(tx, item.id)
-    await assertBudget(tx, item, kind, now)
-    // Phase 5's guard runs here (guardAttemptStart), after the rules above and before the insert.
-    const number = await nextNumber(tx, item.id)
-    const [row] = await tx
-      .insert(attempts)
-      .values({
-        id: crypto.randomUUID(),
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      await lockAttemptStart(tx)
+      const item = await lockItem(tx, input.itemId)
+      stateMove(item, kind)
+      await assertNoActive(tx, item.id)
+      await assertBudget(tx, item, kind, now)
+      await guardAttemptStart(tx, {
         itemId: item.id,
-        number,
-        cycle: item.cycle,
         kind,
-        status: "requested",
-        requestedBy: founderId,
-        instructions,
-        createdAt: now,
+        origin: input.origin,
+        now,
+        actorId: founderId,
+        decisions: input.decisions,
       })
-      .returning()
-    if (!row) throw new AppError("INTERNAL", "The attempt was not created")
-    await appendEvent(tx, {
-      itemId: item.id,
-      at: now,
-      kind: "attempt_requested",
-      actor: { type: "founder", id: founderId },
-      detail: { attemptId: row.id, number, kind, origin: input.origin },
-      cycle: item.cycle,
-    })
-    return row
-  })
+      const number = await nextNumber(tx, item.id)
+      const [row] = await tx
+        .insert(attempts)
+        .values({
+          id: crypto.randomUUID(),
+          itemId: item.id,
+          number,
+          cycle: item.cycle,
+          kind,
+          status: "requested",
+          requestedBy: founderId,
+          instructions,
+          createdAt: now,
+        })
+        .returning()
+      if (!row) throw new AppError("INTERNAL", "The attempt was not created")
+      await appendEvent(tx, {
+        itemId: item.id,
+        at: now,
+        kind: "attempt_requested",
+        actor: { type: "founder", id: founderId },
+        detail: { attemptId: row.id, number, kind, origin: input.origin },
+        cycle: item.cycle,
+      })
+      return row
+    }),
+  )
 }
 
 /**
@@ -269,59 +300,74 @@ export async function startAttempt(
   const externalRef = checkId("externalRef", input.externalRef, EXTERNAL_REF_MAX_CHARS)
   const attemptLimit = checkLimit(input.attemptLimit)
   const { actor, now } = input
-  return db.transaction(async (tx) => {
-    let item = await lockItem(tx, input.itemId)
-    if (externalRef !== undefined) {
-      const [same] = await tx
-        .select()
-        .from(attempts)
-        .where(and(eq(attempts.itemId, item.id), eq(attempts.externalRef, externalRef)))
-      if (same) return same
-    }
-    const move = stateMove(item, kind)
-    await assertNoActive(tx, item.id)
-    // The first limit sent is stored and applies to this very start; a later value is ignored.
-    if (attemptLimit !== undefined && item.attemptLimit === null) {
-      await tx
-        .update(workItems)
-        .set({ attemptLimit, updatedAt: now })
-        .where(eq(workItems.id, item.id))
-      item = { ...item, attemptLimit, updatedAt: now }
-    }
-    await assertBudget(tx, item, kind, now)
-    // Phase 5's guard runs here (guardAttemptStart), after the rules above and before the insert.
-    // The move comes before the insert: the new fix must not count against its own budget guard.
-    if (move) {
-      item = await transitionItem(tx, { item, to: move.to, actor, reason: move.reason, now })
-    }
-    const number = await nextNumber(tx, item.id)
-    const [row] = await tx
-      .insert(attempts)
-      .values({
-        id: crypto.randomUUID(),
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      await lockAttemptStart(tx)
+      let item = await lockItem(tx, input.itemId)
+      // A replay is answered before anything can refuse it: it makes no row, so no policy is read.
+      if (externalRef !== undefined) {
+        const [same] = await tx
+          .select()
+          .from(attempts)
+          .where(and(eq(attempts.itemId, item.id), eq(attempts.externalRef, externalRef)))
+        if (same) return same
+      }
+      const move = stateMove(item, kind)
+      await assertNoActive(tx, item.id)
+      // The first limit an item gets is stored and applies to this very start; a later value is
+      // ignored. It is the agent's, never above the policy's perItem, and the policy's own when the
+      // agent sent none. A refusal further down rolls the write back with the transaction.
+      const policy = await policyForClamp(tx, { itemId: item.id, actorId: actor.id, now })
+      if (item.attemptLimit === null) {
+        const limit = clampedAttemptLimit(attemptLimit, policy)
+        await tx
+          .update(workItems)
+          .set({ attemptLimit: limit, updatedAt: now })
+          .where(eq(workItems.id, item.id))
+        item = { ...item, attemptLimit: limit, updatedAt: now }
+      }
+      await assertBudget(tx, item, kind, now)
+      await guardAttemptStart(tx, {
         itemId: item.id,
-        number,
-        cycle: item.cycle,
         kind,
-        status: "running",
-        startedAt: now,
-        leaseExpiresAt: leaseEnd(now),
-        runId: runId ?? null,
-        externalRef: externalRef ?? null,
-        createdAt: now,
+        origin: "agent_start",
+        now,
+        actorId: actor.id,
+        policy,
       })
-      .returning()
-    if (!row) throw new AppError("INTERNAL", "The attempt was not created")
-    await appendEvent(tx, {
-      itemId: item.id,
-      at: afterMove(now),
-      kind: "attempt_started",
-      actor,
-      detail: { attemptId: row.id, number, kind, externalRef: externalRef ?? null },
-      cycle: item.cycle,
-    })
-    return row
-  })
+      // The move comes before the insert: the new fix must not count against its own budget guard.
+      if (move) {
+        item = await transitionItem(tx, { item, to: move.to, actor, reason: move.reason, now })
+      }
+      const number = await nextNumber(tx, item.id)
+      const [row] = await tx
+        .insert(attempts)
+        .values({
+          id: crypto.randomUUID(),
+          itemId: item.id,
+          number,
+          cycle: item.cycle,
+          kind,
+          status: "running",
+          startedAt: now,
+          leaseExpiresAt: leaseEnd(now),
+          runId: runId ?? null,
+          externalRef: externalRef ?? null,
+          createdAt: now,
+        })
+        .returning()
+      if (!row) throw new AppError("INTERNAL", "The attempt was not created")
+      await appendEvent(tx, {
+        itemId: item.id,
+        at: afterMove(now),
+        kind: "attempt_started",
+        actor,
+        detail: { attemptId: row.id, number, kind, externalRef: externalRef ?? null },
+        cycle: item.cycle,
+      })
+      return row
+    }),
+  )
 }
 
 /**
@@ -348,56 +394,67 @@ export async function claimAttempt(
     .from(attempts)
     .where(eq(attempts.id, input.attemptId))
   if (!seen) throw new AppError("NOT_FOUND", "Attempt not found")
-  return db.transaction(async (tx) => {
-    let item = await lockItem(tx, seen.itemId)
-    const move = stateMove(item, seen.kind)
-    await assertBudget(tx, item, seen.kind, now)
-    if (externalRef !== undefined) {
-      const [clash] = await tx
-        .select({ id: attempts.id })
-        .from(attempts)
-        .where(and(eq(attempts.itemId, item.id), eq(attempts.externalRef, externalRef)))
-      if (clash && clash.id !== input.attemptId) {
-        throw new AppError("CONFLICT", "Another attempt of this item holds that externalRef")
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      await lockAttemptStart(tx)
+      let item = await lockItem(tx, seen.itemId)
+      const move = stateMove(item, seen.kind)
+      await assertBudget(tx, item, seen.kind, now)
+      if (externalRef !== undefined) {
+        const [clash] = await tx
+          .select({ id: attempts.id })
+          .from(attempts)
+          .where(and(eq(attempts.itemId, item.id), eq(attempts.externalRef, externalRef)))
+        if (clash && clash.id !== input.attemptId) {
+          throw new AppError("CONFLICT", "Another attempt of this item holds that externalRef")
+        }
       }
-    }
-    // Phase 5's guard runs here (guardAttemptStart), after the rules above and before the claim.
-    if (move) {
-      item = await transitionItem(tx, { item, to: move.to, actor, reason: move.reason, now })
-    }
-    const [row] = await tx
-      .update(attempts)
-      .set({
-        status: "running",
-        claimedAt: now,
-        startedAt: now,
-        leaseExpiresAt: leaseEnd(now),
-        ...(runId === undefined ? {} : { runId }),
-        ...(externalRef === undefined ? {} : { externalRef }),
+      // A claim is refused only while paused or when the stored policy cannot be read: the budgets were
+      // charged when the attempt row was created.
+      await guardAttemptStart(tx, {
+        itemId: item.id,
+        kind: seen.kind,
+        origin: "agent_claim",
+        now,
+        actorId: actor.id,
       })
-      .where(and(eq(attempts.id, input.attemptId), eq(attempts.status, "requested")))
-      .returning()
-    if (!row) {
-      throw new AppError("CONFLICT", "That attempt was already claimed", {
-        hint: "Another session took it; list attempts again.",
+      if (move) {
+        item = await transitionItem(tx, { item, to: move.to, actor, reason: move.reason, now })
+      }
+      const [row] = await tx
+        .update(attempts)
+        .set({
+          status: "running",
+          claimedAt: now,
+          startedAt: now,
+          leaseExpiresAt: leaseEnd(now),
+          ...(runId === undefined ? {} : { runId }),
+          ...(externalRef === undefined ? {} : { externalRef }),
+        })
+        .where(and(eq(attempts.id, input.attemptId), eq(attempts.status, "requested")))
+        .returning()
+      if (!row) {
+        throw new AppError("CONFLICT", "That attempt was already claimed", {
+          hint: "Another session took it; list attempts again.",
+        })
+      }
+      await appendEvent(tx, {
+        itemId: item.id,
+        at: afterMove(now),
+        kind: "attempt_started",
+        actor,
+        detail: {
+          attemptId: row.id,
+          number: row.number,
+          kind: row.kind,
+          externalRef: row.externalRef,
+          claimed: true,
+        },
+        cycle: item.cycle,
       })
-    }
-    await appendEvent(tx, {
-      itemId: item.id,
-      at: afterMove(now),
-      kind: "attempt_started",
-      actor,
-      detail: {
-        attemptId: row.id,
-        number: row.number,
-        kind: row.kind,
-        externalRef: row.externalRef,
-        claimed: true,
-      },
-      cycle: item.cycle,
-    })
-    return row
-  })
+      return row
+    }),
+  )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -422,43 +479,48 @@ export async function heartbeatAttempt(
     .from(attempts)
     .where(eq(attempts.id, input.attemptId))
   if (!seen) throw new AppError("NOT_FOUND", "Attempt not found")
-  return db.transaction(async (tx) => {
-    const item = await lockItem(tx, seen.itemId)
-    const [cur] = await tx.select().from(attempts).where(eq(attempts.id, input.attemptId))
-    if (!cur) throw new AppError("NOT_FOUND", "Attempt not found")
-    if (cur.status !== "running") {
-      throw new AppError(
-        "CONFLICT",
-        `The attempt is ${cur.status === "requested" ? "not started" : "finished"}.`,
-      )
-    }
-    // A founder stopped the item (or it is done): its running attempt must run out its lease, not
-    // be kept alive by heartbeats. `reopened` is not refused: the sweep retriages it and an attempt
-    // that is still working may still report.
-    if (item.state === "stopped" || item.state === "done") {
-      throw new AppError("CONFLICT", `The work item is ${item.state}: stop working on it.`, {
-        context: { state: item.state },
-        hint: "Finish the attempt, or let its lease run out.",
-      })
-    }
-    if (cur.leaseExpiresAt !== null && cur.leaseExpiresAt <= now) {
-      throw new AppError("CONFLICT", "The attempt's lease has expired", {
-        hint: "It will be marked abandoned; start a new attempt.",
-      })
-    }
-    const leaseExpiresAt = leaseEnd(now)
-    await tx
-      .update(attempts)
-      .set({
-        lastHeartbeatAt: now,
-        leaseExpiresAt,
-        ...(branch === undefined ? {} : { branch }),
-        ...(files === undefined ? {} : { files }),
-        ...(note === undefined ? {} : { note }),
-      })
-      .where(and(eq(attempts.id, cur.id), eq(attempts.status, "running")))
-    return { leaseExpiresAt }
-  })
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      const item = await lockItem(tx, seen.itemId)
+      const [cur] = await tx.select().from(attempts).where(eq(attempts.id, input.attemptId))
+      if (!cur) throw new AppError("NOT_FOUND", "Attempt not found")
+      if (cur.status !== "running") {
+        throw new AppError(
+          "CONFLICT",
+          `The attempt is ${cur.status === "requested" ? "not started" : "finished"}.`,
+        )
+      }
+      // A founder stopped the item (or it is done): its running attempt must run out its lease, not
+      // be kept alive by heartbeats. `reopened` is not refused: the sweep retriages it and an attempt
+      // that is still working may still report.
+      if (item.state === "stopped" || item.state === "done") {
+        throw new AppError("CONFLICT", `The work item is ${item.state}: stop working on it.`, {
+          context: { state: item.state },
+          hint: "Finish the attempt, or let its lease run out.",
+        })
+      }
+      if (cur.leaseExpiresAt !== null && cur.leaseExpiresAt <= now) {
+        throw new AppError("CONFLICT", "The attempt's lease has expired", {
+          hint: "It will be marked abandoned; start a new attempt.",
+        })
+      }
+      // A setup pull request records no workflow and no secret-bearing path (advisory: `files` is the
+      // model's own report; the agent's push check is the enforcing layer).
+      await guardSetupPaths(tx, { item, files, actorId: "agent", now })
+      const leaseExpiresAt = leaseEnd(now)
+      await tx
+        .update(attempts)
+        .set({
+          lastHeartbeatAt: now,
+          leaseExpiresAt,
+          ...(branch === undefined ? {} : { branch }),
+          ...(files === undefined ? {} : { files }),
+          ...(note === undefined ? {} : { note }),
+        })
+        .where(and(eq(attempts.id, cur.id), eq(attempts.status, "running")))
+      return { leaseExpiresAt }
+    }),
+  )
 }
 
 /**
@@ -522,71 +584,74 @@ export async function finishAttempt(
     .from(attempts)
     .where(eq(attempts.id, input.attemptId))
   if (!seen) throw new AppError("NOT_FOUND", "Attempt not found")
-  return db.transaction(async (tx) => {
-    const item = await lockItem(tx, seen.itemId)
-    const [cur] = await tx.select().from(attempts).where(eq(attempts.id, input.attemptId))
-    if (!cur) throw new AppError("NOT_FOUND", "Attempt not found")
-    if (cur.status === "finished") {
-      if (cur.result === result) return cur
-      throw new AppError("CONFLICT", `The attempt already finished as ${cur.result}.`, {
-        context: { result: cur.result },
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      const item = await lockItem(tx, seen.itemId)
+      const [cur] = await tx.select().from(attempts).where(eq(attempts.id, input.attemptId))
+      if (!cur) throw new AppError("NOT_FOUND", "Attempt not found")
+      if (cur.status === "finished") {
+        if (cur.result === result) return cur
+        throw new AppError("CONFLICT", `The attempt already finished as ${cur.result}.`, {
+          context: { result: cur.result },
+        })
+      }
+      if (cur.status !== "running") {
+        throw new AppError("CONFLICT", "The attempt has not started", {
+          hint: "Claim or start it before finishing it.",
+        })
+      }
+      if (result === "investigated" && cur.kind !== "investigate") {
+        throw bad("investigated is a result of an investigation", "result")
+      }
+      if ((result === "approved" || result === "rejected") && cur.kind !== "fix") {
+        throw bad(`${result} is a result of a fix`, "result")
+      }
+      if (result === "approved" || result === "rejected") {
+        if (!reviewer) throw bad(`${result} needs the reviewer's verdict`, "reviewer")
+        const fits =
+          result === "approved" ? reviewer.verdict === "approve" : reviewer.verdict !== "approve"
+        if (!fits)
+          throw bad(`A ${reviewer.verdict} verdict cannot end an attempt as ${result}`, "reviewer")
+      }
+      await guardSetupPaths(tx, { item, files, actorId: actor.id, now })
+      // The sha the reviewer says it read wins: a retry whose finish arrives before its push is
+      // recorded would otherwise bind to the older head. Without one, the recorded pull request's.
+      const reviewedHeadSha =
+        reviewer?.headSha ?? (await headShaOfBranch(tx, item, branch ?? cur.branch))
+      const startedAt = cur.startedAt ?? cur.createdAt
+      const [row] = await tx
+        .update(attempts)
+        .set({
+          status: "finished",
+          result,
+          finishedAt: now,
+          durationMs: Math.max(0, now.getTime() - startedAt.getTime()),
+          reviewedHeadSha,
+          ...(note === undefined ? {} : { note }),
+          ...(files === undefined ? {} : { files }),
+          ...(branch === undefined ? {} : { branch }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(reviewer
+            ? { reviewerVerdict: reviewer.verdict, reviewerSummary: reviewer.summary }
+            : {}),
+        })
+        .where(and(eq(attempts.id, cur.id), eq(attempts.status, "running")))
+        .returning()
+      if (!row) throw new AppError("CONFLICT", "The attempt finished while this call was in flight")
+      await appendEvent(tx, {
+        itemId: item.id,
+        at: now,
+        kind: "attempt_finished",
+        actor,
+        detail: { attemptId: row.id, number: row.number, kind: row.kind, result },
+        cycle: item.cycle,
       })
-    }
-    if (cur.status !== "running") {
-      throw new AppError("CONFLICT", "The attempt has not started", {
-        hint: "Claim or start it before finishing it.",
-      })
-    }
-    if (result === "investigated" && cur.kind !== "investigate") {
-      throw bad("investigated is a result of an investigation", "result")
-    }
-    if ((result === "approved" || result === "rejected") && cur.kind !== "fix") {
-      throw bad(`${result} is a result of a fix`, "result")
-    }
-    if (result === "approved" || result === "rejected") {
-      if (!reviewer) throw bad(`${result} needs the reviewer's verdict`, "reviewer")
-      const fits =
-        result === "approved" ? reviewer.verdict === "approve" : reviewer.verdict !== "approve"
-      if (!fits)
-        throw bad(`A ${reviewer.verdict} verdict cannot end an attempt as ${result}`, "reviewer")
-    }
-    // The sha the reviewer says it read wins: a retry whose finish arrives before its push is
-    // recorded would otherwise bind to the older head. Without one, the recorded pull request's.
-    const reviewedHeadSha =
-      reviewer?.headSha ?? (await headShaOfBranch(tx, item, branch ?? cur.branch))
-    const startedAt = cur.startedAt ?? cur.createdAt
-    const [row] = await tx
-      .update(attempts)
-      .set({
-        status: "finished",
-        result,
-        finishedAt: now,
-        durationMs: Math.max(0, now.getTime() - startedAt.getTime()),
-        reviewedHeadSha,
-        ...(note === undefined ? {} : { note }),
-        ...(files === undefined ? {} : { files }),
-        ...(branch === undefined ? {} : { branch }),
-        ...(sessionId === undefined ? {} : { sessionId }),
-        ...(reviewer
-          ? { reviewerVerdict: reviewer.verdict, reviewerSummary: reviewer.summary }
-          : {}),
-      })
-      .where(and(eq(attempts.id, cur.id), eq(attempts.status, "running")))
-      .returning()
-    if (!row) throw new AppError("CONFLICT", "The attempt finished while this call was in flight")
-    await appendEvent(tx, {
-      itemId: item.id,
-      at: now,
-      kind: "attempt_finished",
-      actor,
-      detail: { attemptId: row.id, number: row.number, kind: row.kind, result },
-      cycle: item.cycle,
-    })
-    // An approved fix may be the last fact a merge approval waits for (the pull request can already
-    // be open). Its event is one millisecond after the finish, so (at, id) keeps the story's order.
-    await ensureMergeApproval(tx, item.id, afterMove(now))
-    return row
-  })
+      // An approved fix may be the last fact a merge approval waits for (the pull request can already
+      // be open). Its event is one millisecond after the finish, so (at, id) keeps the story's order.
+      await ensureMergeApproval(tx, item.id, afterMove(now))
+      return row
+    }),
+  )
 }
 
 /**

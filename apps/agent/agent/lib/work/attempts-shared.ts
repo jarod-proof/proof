@@ -11,8 +11,10 @@ import {
   INTAKE_TICKET_ATTRIBUTE,
   intakeIssueNumber,
   isAutonomous,
+  isScheduleAppAuth,
   isSummaryOnly,
   isTicketRun,
+  isTrusted,
   workItemIssue,
 } from "../trust.js"
 import { storable } from "./storable.js"
@@ -40,6 +42,12 @@ export interface StationCall {
   sessionId: string
   callId: string
   subject: AttemptSubject | null
+  /**
+   * Whether a PERSON is behind the session ({@link attendedOf}), computed by the wrapper from the
+   * session's auth. It is not `subject === null`: a summary-only run, a session with no auth and a
+   * schedule-dispatched turn have no subject either, and none of them is a person.
+   */
+  attended: boolean
   /** Sent on the first fix attempt of an item (the implementer); hq stores the first one. */
   attemptLimit?: number
 }
@@ -110,6 +118,20 @@ export const ASK_CAPS = {
 /** The error the orchestrator sees when an item has used its fix attempts. Never retried. */
 export const ATTEMPT_LIMIT_MESSAGE = "The attempt limit for this item is reached; stop and say so"
 
+/**
+ * What every `PolicyRefusal` message starts with (`lib/policy/gate.ts`), so the orchestrator, the
+ * logs and the tests can recognise one. Defined here, in the body-safe file, so a wrapper needs no
+ * import of the policy modules to name it.
+ */
+export const POLICY_REFUSAL_PREFIX = "Policy refusal: "
+
+/**
+ * What the lookup of a session's work item found: the item, nothing (the list was empty), or a
+ * failure (hq could not be asked). The three are never collapsed into a nullable string: an
+ * unattended session that lost its item to an hq error is refused like one that never had an item.
+ */
+export type ItemLookup = { kind: "found"; itemRef: string } | { kind: "none" } | { kind: "failed" }
+
 const RECURRENCE_TEXT = "No new signal like this in the verification window"
 const CI_TEXT = "All checks on the pull request pass"
 const COMMIT_ID = /^[0-9a-f]{7,64}$/i
@@ -145,6 +167,29 @@ export function subjectOf(auth: SessionAuthContext | null): AttemptSubject | nul
     }
   }
   return null
+}
+
+/** What a Slack person's principal id looks like: `slack:<team>:<user>`. */
+const SLACK_PERSON = /^slack:[A-Za-z0-9]+:[A-Za-z0-9]+$/
+
+/**
+ * Whether a PERSON is behind this session: a user principal that the channel vouched for, which is
+ * a trusted mention (`stampTrusted`, set by `onComment` for an owner, member or collaborator) or an
+ * allowed Slack person (`slack:<team>:<user>`; the workspace allowlist reads the environment, so
+ * this pure function checks the shape only, the channel having applied the allowlist before any
+ * turn). Everything else is NOT attended, fail closed: no auth, an autonomous run (an issue, a
+ * ticket, a CI fix, a summary), eve's schedule or any other runtime or app principal, and a
+ * signed-in user that no stamp vouches for (the dev TUI, a pull request author, a Vercel-OIDC user).
+ * Pure; safe in a workflow body.
+ */
+export function attendedOf(auth: SessionAuthContext | null): boolean {
+  if (auth === null || auth.principalType !== "user" || auth.authenticator === "app") {
+    return false
+  }
+  if (isAutonomous(auth) || isScheduleAppAuth(auth)) {
+    return false
+  }
+  return isTrusted(auth) || SLACK_PERSON.test(auth.principalId)
 }
 
 /** The attempt's `externalRef`: `<sessionId>:<callId>:<station>`. */

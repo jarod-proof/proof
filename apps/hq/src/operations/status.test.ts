@@ -4,6 +4,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 
 import { createHqHarness, type TestPerson } from "../app.test.helpers"
+import { pauseAgents, resumeAgents } from "../data/pause"
 import { resetWork, seedItem, seedPullRequest } from "../data/work.test.helpers"
 import {
   agentQuestions,
@@ -32,6 +33,7 @@ interface StatusJson {
     pendingMergeApprovals: number
     openQuestions: number
   } | null
+  autonomy: { paused: boolean }
 }
 
 // get_factory_status over the real app on PGlite, with the clock fixed at 2026-11-17T12:00:00Z.
@@ -144,6 +146,7 @@ describe("get_factory_status (PGlite)", () => {
     const body = await ok()
     expect(Object.keys(body).sort()).toEqual([
       "allowance",
+      "autonomy",
       "now",
       "pendingProposals",
       "runners",
@@ -246,6 +249,7 @@ describe("get_factory_status (PGlite)", () => {
     // every Phase 3 field is still there
     expect(Object.keys(body).sort()).toEqual([
       "allowance",
+      "autonomy",
       "now",
       "pendingProposals",
       "runners",
@@ -282,6 +286,26 @@ describe("get_factory_status (PGlite)", () => {
     })
     expect((await ok()).work?.pendingMergeApprovals).toBe(0)
     await resetWork(hq.db)
+  })
+
+  it("get_factory_status has autonomy.paused and every Phase 3 and 4 field", async () => {
+    await resumeAgents(hq.db, { founderId: founder.userId, now: NOW })
+    const idle = await ok()
+    expect(Object.keys(idle).sort()).toEqual(
+      ["allowance", "autonomy", "now", "pendingProposals", "runners", "work"].sort(),
+    )
+    expect(idle.autonomy).toEqual({ paused: false })
+    expect(idle.runners).toHaveLength(3)
+    await pauseAgents(hq.db, { founderId: founder.userId, note: "hold", now: NOW })
+    try {
+      const held = await ok()
+      expect(held.autonomy).toEqual({ paused: true })
+      // nothing else moved
+      expect({ ...held, autonomy: undefined }).toEqual({ ...idle, autonomy: undefined })
+    } finally {
+      await resumeAgents(hq.db, { founderId: founder.userId, now: NOW })
+    }
+    expect((await ok()).autonomy).toEqual({ paused: false })
   })
 
   it("a key with hq_run:read and hq_proposal:read but not hq_spend:read gets 403", async () => {
@@ -365,6 +389,7 @@ describe("get_factory_status without the work tables (PGlite)", () => {
       expect(rest).toEqual(restBefore)
       expect(Object.keys(body).sort()).toEqual([
         "allowance",
+        "autonomy",
         "now",
         "pendingProposals",
         "runners",

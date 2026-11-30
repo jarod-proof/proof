@@ -1,19 +1,7 @@
 import { Link } from "@tanstack/react-router"
 
 import type { FactoryStatus } from "../api/schemas"
-
-const MINUTE = 60_000
-const HOUR = 60 * MINUTE
-const DAY = 24 * HOUR
-
-/** Relative to hq's own clock (`status.now`), so the text never depends on the browser's. */
-function ago(from: string, now: string): string {
-  const ms = Math.max(0, Date.parse(now) - Date.parse(from))
-  if (ms < MINUTE) return "just now"
-  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m ago`
-  if (ms < DAY) return `${Math.floor(ms / HOUR)}h ago`
-  return `${Math.floor(ms / DAY)}d ago`
-}
+import { ago } from "../lib/relative-time"
 
 function lastRunLine(status: FactoryStatus): string {
   let newest: { runner: string; at: string } | null = null

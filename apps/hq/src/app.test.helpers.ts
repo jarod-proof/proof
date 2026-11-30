@@ -1,5 +1,6 @@
 // Test-only: hq's real app on in-process Postgres (PGlite), with helpers to sign people up, mint API
 // keys and call it over HTTP.
+import type { AnyOperation } from "@proof/api"
 import { createAuth } from "@proof/auth"
 import { user } from "@proof/db"
 import { eq } from "drizzle-orm"
@@ -70,6 +71,8 @@ export async function createHqHarness(
     slackDailyGrantCapUsd?: number
     /** How an attempt starts; unset, hq's default (`label`). */
     dispatchMode?: "label" | "claim"
+    /** Operations added to the registry, as `createHqApp` takes them (the conditional ones, in their tests). */
+    extraOperations?: readonly AnyOperation[]
   } = {},
 ) {
   const founderEmails = opts.founderEmails ?? []
@@ -96,6 +99,7 @@ export async function createHqHarness(
     now,
     baseURL: BASE,
     dispatchMode: opts.dispatchMode,
+    extraOperations: opts.extraOperations,
     slack: {
       signingSecret: TEST_SLACK_SECRET,
       teamId: TEST_SLACK_TEAM,

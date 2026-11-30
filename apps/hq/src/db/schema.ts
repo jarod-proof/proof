@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm"
 import {
+  bigint,
   boolean,
   check,
   date,
@@ -36,6 +37,10 @@ import {
   WINDOW_STATUSES,
   WORK_EVENT_KINDS,
 } from "../work/types"
+
+// Phase 5: the policy vocabulary. The schema imports it, never the reverse.
+import { JOURNEY_ID_PATTERN } from "../policy/constants"
+import type { PolicyConfig, ProbeStatus, ReadinessCheckId } from "../policy/types"
 
 /**
  * hq's own tables live in the `hq` Postgres schema, beside starter's auth tables in `public`
@@ -572,4 +577,137 @@ export const workItemEvents = hq.table(
     cycle: integer("cycle").notNull(),
   },
   (t) => [index("work_item_events_item_at_idx").on(t.itemId, t.at)],
+)
+
+// Phase 5: autonomy policy, its audit trail and readiness. The vocabulary (check ids, statuses,
+// levels) lives in `policy/`; this file imports it, never the reverse. The text enums are
+// TypeScript-only, so a new value costs no migration. Migrations `autonomy_and_readiness` (the
+// tables) and `policy_append_only` (the triggers).
+
+/** Everything the audit records. The last three are written only by conditional nodes. */
+export const POLICY_AUDIT_KINDS = [
+  "policy_saved",
+  "policy_refused",
+  "paused",
+  "resumed",
+  "action_refused",
+  "merge_gate",
+  "readiness_recorded",
+  "readiness_attested",
+  "setup_requested",
+  "auto_dispatched",
+  "auto_merge_decided",
+  "default_applied",
+] as const
+export type PolicyAuditKind = (typeof POLICY_AUDIT_KINDS)[number]
+
+/** Who an audit row names: a founder, an agent key, hq itself, or the policy engine's verdict. */
+export const POLICY_ACTOR_TYPES = ["founder", "agent", "system", "policy"] as const
+export type PolicyActorType = (typeof POLICY_ACTOR_TYPES)[number]
+
+/**
+ * Every saved policy, forever (a trigger refuses UPDATE and DELETE). The current policy is the
+ * highest version; none stored means `DEFAULT_POLICY` at version 0. `createdBy` is a founder id,
+ * or `system:tuning` for a save made by Phase 7's sweep (the one system exception).
+ */
+export const autonomyPolicies = hq.table("autonomy_policies", {
+  version: integer("version").primaryKey(),
+  config: jsonb("config").$type<PolicyConfig>().notNull(),
+  createdAt: at("created_at").notNull(),
+  createdBy: text("created_by").notNull(),
+  note: text("note"),
+})
+
+/**
+ * What the policy decided and who changed it, forever (a trigger). `seq` is generated, so the order
+ * of rows is the order they were written; the pause state is the newest `paused` or `resumed` row.
+ * `reason` is a `RefusalReason`; `message` is at most 300 characters.
+ */
+export const policyAudit = hq.table(
+  "policy_audit",
+  {
+    seq: bigint("seq", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    at: at("at").notNull(),
+    kind: text("kind", { enum: POLICY_AUDIT_KINDS }).notNull(),
+    actorType: text("actor_type", { enum: POLICY_ACTOR_TYPES }).notNull(),
+    actorId: text("actor_id").notNull(),
+    /** A work item id or a repo. */
+    subject: text("subject"),
+    reason: text("reason"),
+    message: text("message"),
+    detail: jsonb("detail").$type<Record<string, unknown>>(),
+    policyVersion: integer("policy_version"),
+  },
+  (t) => [index("policy_audit_kind_seq_idx").on(t.kind, t.seq)],
+)
+
+/**
+ * Every probe result, forever (a trigger). The newest by `probedAt` is the check's current state.
+ * `detail` is at most 300 characters; `evidence` at most 10 strings of 300; `data` carries the
+ * journeys an e2e check covers.
+ */
+export const readinessResults = hq.table(
+  "readiness_results",
+  {
+    id: text("id").primaryKey(),
+    repo: text("repo").notNull(),
+    checkId: text("check_id").$type<ReadinessCheckId>().notNull(),
+    status: text("status").$type<ProbeStatus>().notNull(),
+    detail: text("detail").notNull(),
+    evidence: jsonb("evidence").$type<string[]>().notNull(),
+    data: jsonb("data").$type<{ journeys: { id: string; covered: boolean }[] }>(),
+    probedAt: at("probed_at").notNull(),
+    recordedBy: text("recorded_by").notNull(),
+  },
+  (t) => [index("readiness_results_repo_check_probed_idx").on(t.repo, t.checkId, t.probedAt)],
+)
+
+/** A founder's word that a check holds, forever (a trigger). `note` is at most 300 characters. */
+export const readinessAttestations = hq.table("readiness_attestations", {
+  id: text("id").primaryKey(),
+  repo: text("repo").notNull(),
+  checkId: text("check_id").$type<ReadinessCheckId>().notNull(),
+  note: text("note").notNull(),
+  attestedBy: text("attested_by").notNull(),
+  attestedAt: at("attested_at").notNull(),
+  expiresAt: at("expires_at").notNull(),
+})
+
+/**
+ * A founder's ask to probe a repo. The only table here that is updated: `fulfilledAt`, once the
+ * probe's results came in (a trigger refuses a change to any other column, and every delete).
+ */
+export const readinessProbeRequests = hq.table("readiness_probe_requests", {
+  id: text("id").primaryKey(),
+  repo: text("repo").notNull(),
+  requestedBy: text("requested_by").notNull(),
+  requestedAt: at("requested_at").notNull(),
+  fulfilledAt: at("fulfilled_at"),
+})
+
+/**
+ * A request to close a readiness gap, with the work item that carries it, forever (a trigger). One
+ * open setup per (repo, check, journey) is held in code under an advisory lock. The journey id is
+ * put in a brief and a branch name, so the database accepts only a slug.
+ */
+export const readinessSetups = hq.table(
+  "readiness_setups",
+  {
+    id: text("id").primaryKey(),
+    repo: text("repo").notNull(),
+    checkId: text("check_id").$type<ReadinessCheckId>().notNull(),
+    journeyId: text("journey_id"),
+    itemId: text("item_id")
+      .notNull()
+      .references(() => workItems.id),
+    createdBy: text("created_by").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    index("readiness_setups_repo_check_idx").on(t.repo, t.checkId),
+    check(
+      "readiness_setups_journey_id_slug",
+      sql`${t.journeyId} IS NULL OR ${t.journeyId} ~ ${sql.raw(`'${JOURNEY_ID_PATTERN.source}'`)}`,
+    ),
+  ],
 )

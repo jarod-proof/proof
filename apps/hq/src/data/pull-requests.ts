@@ -17,6 +17,7 @@ import {
 } from "../work/types"
 import type { WorkState } from "../work/machine"
 import { BRANCH_MAX_CHARS } from "./attempts"
+import { guardSetupPaths, withRefusalAudit } from "./enforce"
 import { ensureMergeApproval, voidMergeApprovals } from "./merge-approvals"
 import { appendEvent } from "./work-events"
 import {
@@ -222,201 +223,224 @@ export async function recordPullRequest(
   const found = await findItem(db, input.itemId, branch, number, repo)
   if (!found) return { matched: false, itemId: null, state: null }
 
-  return db.transaction(async (tx) => {
-    let item = await lockItem(tx, found.id)
-    if (url.toLowerCase() !== `https://github.com/${item.repo}/pull/${number}`) {
-      throw bad(`url must be a pull request of ${item.repo}`, "url")
-    }
-    const canonicalUrl = `https://github.com/${item.repo}/pull/${number}`
-    const [existing] = await tx
-      .select()
-      .from(pullRequests)
-      .where(and(eq(pullRequests.itemId, item.id), eq(pullRequests.number, number)))
-    if (existing?.state === "merged") {
-      if (input.state !== undefined && input.state !== "merged") {
-        throw new AppError(
-          "CONFLICT",
-          `Pull request #${number} is merged and cannot be ${input.state}.`,
-        )
+  return withRefusalAudit(db, () =>
+    db.transaction(async (tx) => {
+      let item = await lockItem(tx, found.id)
+      if (url.toLowerCase() !== `https://github.com/${item.repo}/pull/${number}`) {
+        throw bad(`url must be a pull request of ${item.repo}`, "url")
       }
-      if (headSha !== undefined && headSha !== existing.headSha) {
-        throw new AppError("CONFLICT", `Pull request #${number} is merged: its head cannot change.`)
+      // A readiness setup records no workflow and no secret-bearing path: the files of the attempt
+      // that reported this branch are read here (advisory; the agent's push check is the enforcing
+      // layer). A pull request GitHub already merged or closed is a fact to record, not to refuse.
+      if (input.state !== "merged" && input.state !== "closed") {
+        const [reported] = await tx
+          .select({ files: attempts.files })
+          .from(attempts)
+          .where(
+            and(
+              eq(attempts.itemId, item.id),
+              eq(attempts.cycle, item.cycle),
+              eq(attempts.branch, branch),
+            ),
+          )
+          .orderBy(desc(attempts.number))
+          .limit(1)
+        await guardSetupPaths(tx, { item, files: reported?.files, actorId: actor.id, now })
       }
-    }
-    if (!existing) {
-      for (const [field, value] of [
-        ["base", base],
-        ["headSha", headSha],
-        ["isDraft", input.isDraft],
-        ["state", input.state],
-      ] as const) {
-        if (value === undefined)
-          throw bad(`${field} is required for a pull request not yet recorded`, field)
+      const canonicalUrl = `https://github.com/${item.repo}/pull/${number}`
+      const [existing] = await tx
+        .select()
+        .from(pullRequests)
+        .where(and(eq(pullRequests.itemId, item.id), eq(pullRequests.number, number)))
+      if (existing?.state === "merged") {
+        if (input.state !== undefined && input.state !== "merged") {
+          throw new AppError(
+            "CONFLICT",
+            `Pull request #${number} is merged and cannot be ${input.state}.`,
+          )
+        }
+        if (headSha !== undefined && headSha !== existing.headSha) {
+          throw new AppError(
+            "CONFLICT",
+            `Pull request #${number} is merged: its head cannot change.`,
+          )
+        }
       }
-    }
+      if (!existing) {
+        for (const [field, value] of [
+          ["base", base],
+          ["headSha", headSha],
+          ["isDraft", input.isDraft],
+          ["state", input.state],
+        ] as const) {
+          if (value === undefined)
+            throw bad(`${field} is required for a pull request not yet recorded`, field)
+        }
+      }
 
-    const state = input.state ?? existing?.state ?? "open"
-    const nextHead = headSha ?? existing?.headSha ?? ""
-    const headChanged = existing !== undefined && nextHead !== existing.headSha
-    const stateChanged = existing === undefined || state !== existing.state
-    const draftChanged =
-      existing !== undefined && input.isDraft !== undefined && input.isDraft !== existing.isDraft
-    const mergedAt =
-      existing?.mergedAt ??
-      (state === "merged"
-        ? new Date(Math.min((mergedAtInput ?? now).getTime(), now.getTime()))
-        : null)
-    const closedAt =
-      state === "closed"
-        ? existing?.state === "closed"
-          ? (existing.closedAt ?? now)
-          : now
-        : state === "open"
-          ? null
-          : (existing?.closedAt ?? null)
+      const state = input.state ?? existing?.state ?? "open"
+      const nextHead = headSha ?? existing?.headSha ?? ""
+      const headChanged = existing !== undefined && nextHead !== existing.headSha
+      const stateChanged = existing === undefined || state !== existing.state
+      const draftChanged =
+        existing !== undefined && input.isDraft !== undefined && input.isDraft !== existing.isDraft
+      const mergedAt =
+        existing?.mergedAt ??
+        (state === "merged"
+          ? new Date(Math.min((mergedAtInput ?? now).getTime(), now.getTime()))
+          : null)
+      const closedAt =
+        state === "closed"
+          ? existing?.state === "closed"
+            ? (existing.closedAt ?? now)
+            : now
+          : state === "open"
+            ? null
+            : (existing?.closedAt ?? null)
 
-    const values = {
-      state,
-      headSha: nextHead,
-      base: base ?? existing?.base ?? "",
-      isDraft: input.isDraft ?? existing?.isDraft ?? false,
-      additions: additions ?? existing?.additions ?? null,
-      deletions: deletions ?? existing?.deletions ?? null,
-      files: files ?? existing?.files ?? null,
-      checks: checks ? upsertChecks(existing?.checks ?? [], checks) : (existing?.checks ?? []),
-      mergedAt,
-      mergedBy: existing?.mergedBy ?? mergedBy ?? null,
-      closedAt,
-      updatedAt: now,
-    }
-    let row: typeof pullRequests.$inferSelect | undefined
-    if (existing) {
-      ;[row] = await tx
-        .update(pullRequests)
-        .set(values)
-        .where(eq(pullRequests.id, existing.id))
-        .returning()
-    } else {
-      const [attempt] = await tx
-        .select({ id: attempts.id })
-        .from(attempts)
-        .where(and(eq(attempts.itemId, item.id), eq(attempts.branch, branch)))
-        // The current cycle's attempt first: a reused branch must tie the pull request to this
-        // cycle (`currentPullRequest` reads the cycle through this attempt).
-        .orderBy(
-          desc(sql`(${attempts.cycle} = ${item.cycle})`),
-          desc(attempts.createdAt),
-          desc(attempts.number),
-          desc(attempts.id),
-        )
-        .limit(1)
-      ;[row] = await tx
-        .insert(pullRequests)
-        .values({
-          id: crypto.randomUUID(),
+      const values = {
+        state,
+        headSha: nextHead,
+        base: base ?? existing?.base ?? "",
+        isDraft: input.isDraft ?? existing?.isDraft ?? false,
+        additions: additions ?? existing?.additions ?? null,
+        deletions: deletions ?? existing?.deletions ?? null,
+        files: files ?? existing?.files ?? null,
+        checks: checks ? upsertChecks(existing?.checks ?? [], checks) : (existing?.checks ?? []),
+        mergedAt,
+        mergedBy: existing?.mergedBy ?? mergedBy ?? null,
+        closedAt,
+        updatedAt: now,
+      }
+      let row: typeof pullRequests.$inferSelect | undefined
+      if (existing) {
+        ;[row] = await tx
+          .update(pullRequests)
+          .set(values)
+          .where(eq(pullRequests.id, existing.id))
+          .returning()
+      } else {
+        const [attempt] = await tx
+          .select({ id: attempts.id })
+          .from(attempts)
+          .where(and(eq(attempts.itemId, item.id), eq(attempts.branch, branch)))
+          // The current cycle's attempt first: a reused branch must tie the pull request to this
+          // cycle (`currentPullRequest` reads the cycle through this attempt).
+          .orderBy(
+            desc(sql`(${attempts.cycle} = ${item.cycle})`),
+            desc(attempts.createdAt),
+            desc(attempts.number),
+            desc(attempts.id),
+          )
+          .limit(1)
+        ;[row] = await tx
+          .insert(pullRequests)
+          .values({
+            id: crypto.randomUUID(),
+            itemId: item.id,
+            attemptId: attempt?.id ?? null,
+            number,
+            url: canonicalUrl,
+            branch,
+            // `openedAt` orders the item's pull requests (`currentPullRequest`: the newest is the
+            // current one). A row first seen already merged was opened no later than its merge, and
+            // `mergedAt` is the agent's word: an old one must not make a stale merge the item's
+            // newest pull request, so it sorts where the merge happened, not where it was reported.
+            openedAt: state === "merged" && mergedAt ? mergedAt : now,
+            ...values,
+          })
+          .returning()
+      }
+      if (!row) throw new AppError("INTERNAL", "The pull request was not stored")
+      const pull = row
+
+      let tick = 0
+      const next = () => new Date(now.getTime() + tick++)
+      if (stateChanged || headChanged || draftChanged) {
+        await appendEvent(tx, {
           itemId: item.id,
-          attemptId: attempt?.id ?? null,
-          number,
-          url: canonicalUrl,
-          branch,
-          // `openedAt` orders the item's pull requests (`currentPullRequest`: the newest is the
-          // current one). A row first seen already merged was opened no later than its merge, and
-          // `mergedAt` is the agent's word: an old one must not make a stale merge the item's
-          // newest pull request, so it sorts where the merge happened, not where it was reported.
-          openedAt: state === "merged" && mergedAt ? mergedAt : now,
-          ...values,
+          at: next(),
+          kind: "pull_request",
+          actor,
+          detail: {
+            pullRequestId: pull.id,
+            number,
+            state,
+            headSha: nextHead,
+            isDraft: pull.isDraft,
+            created: existing === undefined,
+          },
+          cycle: item.cycle,
         })
-        .returning()
-    }
-    if (!row) throw new AppError("INTERNAL", "The pull request was not stored")
-    const pull = row
+      }
 
-    let tick = 0
-    const next = () => new Date(now.getTime() + tick++)
-    if (stateChanged || headChanged || draftChanged) {
-      await appendEvent(tx, {
-        itemId: item.id,
-        at: next(),
-        kind: "pull_request",
-        actor,
-        detail: {
+      // Approvals that no longer mean what they said.
+      if (headChanged) {
+        await voidMergeApprovals(tx, {
+          itemId: item.id,
           pullRequestId: pull.id,
-          number,
-          state,
-          headSha: nextHead,
-          isDraft: pull.isDraft,
-          created: existing === undefined,
-        },
-        cycle: item.cycle,
-      })
-    }
-
-    // Approvals that no longer mean what they said.
-    if (headChanged) {
-      await voidMergeApprovals(tx, {
-        itemId: item.id,
-        pullRequestId: pull.id,
-        statuses: ["pending", "approved"],
-        reason: "head_sha_changed",
-        exceptHeadSha: nextHead,
-        cycle: item.cycle,
-        at: next,
-      })
-    }
-    if (input.state === "closed" || input.state === "merged") {
-      await voidMergeApprovals(tx, {
-        itemId: item.id,
-        pullRequestId: pull.id,
-        statuses: ["pending"],
-        reason: input.state === "closed" ? "pull_request_closed" : "merged",
-        cycle: item.cycle,
-        at: next,
-      })
-    }
-
-    // The moves: only the item's pull request of its current cycle drives it.
-    const current = await currentPullRequest(tx, item)
-    if (current?.id === pull.id) {
-      // A move is driven by news: a merge or a close is new only when the row's state changed, so
-      // a redelivered merge (or any later event on a merged pull request) moves nothing.
-      const newMerge = input.state === "merged" && stateChanged
-      const newClose = input.state === "closed" && stateChanged
-      const opened =
-        item.state === "attempt" &&
-        (newMerge || (state === "open" && (stateChanged || headChanged)))
-      if (opened) {
-        item = await transitionItem(tx, {
-          item,
-          to: "review",
-          actor,
-          reason: "pull_request_opened",
-          now: next(),
+          statuses: ["pending", "approved"],
+          reason: "head_sha_changed",
+          exceptHeadSha: nextHead,
+          cycle: item.cycle,
+          at: next,
         })
       }
-      // The second hop of a merge from `attempt` is one millisecond after the first (`next`), so
-      // its event orders after it; its `state_changed_at` is that instant too.
-      if (newMerge && item.state === "review") {
-        item = await transitionItem(tx, {
-          item,
-          to: "deploy",
-          actor,
-          reason: "pull_request_merged",
-          now: next(),
-        })
-        await abandonRequestedAttempts(tx, item, next)
-      }
-      if (newClose && item.state === "review") {
-        item = await transitionItem(tx, {
-          item,
-          to: "stopped",
-          actor,
-          reason: "pull_request_closed",
-          now: next(),
+      if (input.state === "closed" || input.state === "merged") {
+        await voidMergeApprovals(tx, {
+          itemId: item.id,
+          pullRequestId: pull.id,
+          statuses: ["pending"],
+          reason: input.state === "closed" ? "pull_request_closed" : "merged",
+          cycle: item.cycle,
+          at: next,
         })
       }
-    }
 
-    await ensureMergeApproval(tx, item.id, next())
-    return { matched: true, itemId: item.id, state: item.state }
-  })
+      // The moves: only the item's pull request of its current cycle drives it.
+      const current = await currentPullRequest(tx, item)
+      if (current?.id === pull.id) {
+        // A move is driven by news: a merge or a close is new only when the row's state changed, so
+        // a redelivered merge (or any later event on a merged pull request) moves nothing.
+        const newMerge = input.state === "merged" && stateChanged
+        const newClose = input.state === "closed" && stateChanged
+        const opened =
+          item.state === "attempt" &&
+          (newMerge || (state === "open" && (stateChanged || headChanged)))
+        if (opened) {
+          item = await transitionItem(tx, {
+            item,
+            to: "review",
+            actor,
+            reason: "pull_request_opened",
+            now: next(),
+          })
+        }
+        // The second hop of a merge from `attempt` is one millisecond after the first (`next`), so
+        // its event orders after it; its `state_changed_at` is that instant too.
+        if (newMerge && item.state === "review") {
+          item = await transitionItem(tx, {
+            item,
+            to: "deploy",
+            actor,
+            reason: "pull_request_merged",
+            now: next(),
+          })
+          await abandonRequestedAttempts(tx, item, next)
+        }
+        if (newClose && item.state === "review") {
+          item = await transitionItem(tx, {
+            item,
+            to: "stopped",
+            actor,
+            reason: "pull_request_closed",
+            now: next(),
+          })
+        }
+      }
+
+      await ensureMergeApproval(tx, item.id, next())
+      return { matched: true, itemId: item.id, state: item.state }
+    }),
+  )
 }
