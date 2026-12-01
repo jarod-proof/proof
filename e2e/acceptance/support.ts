@@ -30,27 +30,29 @@ import { workRepoOf } from "./work-repo"
 // in one run (two targets, or a retry) is refused by `claimRun` below, before it writes anything.
 //
 // SIGN-INS. hq limits sign-ins to 5 per minute and counts the ones that succeed too (HTTP 429
-// with `x-retry-after`). One run of the fifteen journeys makes these, in any order:
+// with `x-retry-after`). One run of the seventeen journeys makes these, in any order:
 //   founderClient()                       1  memoised for the worker (see there): brain, proposals,
 //                                            slack, spend, app-approvals, app-digest, app-runner,
-//                                            the three work journeys and the three autonomy and
-//                                            readiness journeys all share it
+//                                            the three work journeys, the three autonomy and
+//                                            readiness journeys and the two intent and design
+//                                            journeys all share it
 //   app-shell (the app's sign-in form)    2  one wrong password, one right
 //   proposals (browser, /admin/login)     1
 //   app-approvals, app-digest, app-runner,
 //   work-pipeline, work-decisions,
 //   work-reopen, autonomy-policy,
-//   autonomy-pause, readiness             0  each starts from the founder's session cookie in the
+//   autonomy-pause, readiness, intent-goal-items,
+//   design-comment-accept                 0  each starts from the founder's session cookie in the
 //                                            browser (openAppAsFounder), which founderClient holds
 //   review                                0
-// That is 4, under the limit of 5, so a run does not have to wait (the six journeys of Phases 4
-// and 5 add none: they run as the agent's key, which signs nothing in, and as that one founder
+// That is 4, under the limit of 5, so a run does not have to wait (the eight journeys of Phases 4,
+// 5 and 6 add none: they run as the agent's key, which signs nothing in, and as that one founder
 // session). Two runs less than a minute apart add up. If a browser did not accept the injected
-// cookie, openAppAsFounder falls back to signInThroughApp in each of the nine app journeys: up to
-// 27 more submits (9 journeys, 3 tries each), usually 9, and the run is then slower. signInFounder and
+// cookie, openAppAsFounder falls back to signInThroughApp in each of the eleven app journeys: up to
+// 33 more submits (11 journeys, 3 tries each), usually 11, and the run is then slower. signInFounder and
 // signInThroughApp wait out a 429 for the time hq names; the proposals journey's /admin/login
 // sign-in (Phase 1, unchanged) does NOT, so a run that exceeds the limit can still fail there, and
-// which journey meets the 429 first is the runner's order, not fixed. The nine app journeys never
+// which journey meets the 429 first is the runner's order, not fixed. The eleven app journeys never
 // sign out: their cookie is the session founderClient keeps; only app-shell (which signs in for
 // itself) signs out.
 //
@@ -75,6 +77,23 @@ import { workRepoOf } from "./work-repo"
 //   pause      autonomy-pause pauses all agents for a few seconds with a note that carries the run's
 //              tag, and lifts only a pause with that note (see endAutonomy); any other pause is a
 //              founder's, is never lifted, and is reported.
+//
+// WHAT THE PHASE 6 JOURNEYS SPEND, on a real org (goals, specs and designs have no delete in hq):
+//   sign-ins   none of their own; attempts none (no attempt is started: the items they make wait in
+//              triage and are stopped, and no fake records one). The suite stays at 4 sign-ins and
+//              10 attempts, of 40 a day.
+//   rows       intent-goal-items leaves a goal, a spec (two versions: the founder's and the one the
+//              approved proposal wrote), one refinement request (drafted), one approved proposal and
+//              six work items on a synthetic repository, all stopped. design-comment-accept leaves
+//              one design (svg, two versions, one comment answered) accepted at its final head on a
+//              synthetic repository that exists nowhere: nothing merges, there is no merge
+//              operation. Both are named acceptance-<tag>. A run that fails before its ending can
+//              leave a spec's refinement requested or a design drafting or in review: the ending
+//              names it (endIntent, endDesign).
+//   repository the design's repository is the one the journey names when it requests the design
+//              (the app's form has no repository field and sends the board's first one, which a
+//              journey cannot control), and the fake designer refuses to write unless it begins
+//              with acceptance/.
 //
 //   FACTORY_ACCEPTANCE=1   the switch: without it the journeys skip, so a plain `pnpm e2e` never
 //                          touches a real org (they spend, grant and open pull requests)
@@ -608,7 +627,7 @@ export interface WorkItemFacts {
     mergedAt: string | null
   } | null
   mergeApproval: { status: string; headSha: string; decidedBy: string | null } | null
-  signal: { occurrences: number } | null
+  signal: { source: string; occurrences: number } | null
 }
 
 /** One work item as a founder (or any caller that may read) sees it: 200 or an error naming why. */
@@ -1362,4 +1381,469 @@ export async function readinessOf(
 export async function publicText(path: string): Promise<{ status: number; text: string }> {
   const res = await fetch(new URL(path, hqBase()))
   return { status: res.status, text: await res.text() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Phase 6 journeys (intent-goal-items, design-comment-accept): a goal, a spec and the items it
+// becomes, and a design with a pinned comment and an accept, recorded by stand-ins for the agent.
+// No model, no GitHub: the stand-ins call hq with the agent's key and copy the agent's own
+// deterministic fakes (apps/agent/agent/lib/intent/drafters.ts), which this file may not import.
+// ---------------------------------------------------------------------------------------------
+
+/** A spec's fields as hq stores them (a spec is parsed by hq; the journeys only copy it). */
+export interface SpecFieldsFacts {
+  outcome: string
+  outOfScope: string[]
+  riskTier: 1 | 2 | 3
+  riskNote: string
+  checks: { key: string; text: string; method: string; detail?: string }[]
+  steps: { key: string; text: string; role: string; detail?: string }[]
+}
+
+/** What a read of a spec says (the fields the journeys look at). */
+export interface SpecFacts {
+  id: string
+  slug: string
+  title: string
+  repo: string
+  version: number
+  refinedByAgent: boolean
+  readable: boolean
+  fields: SpecFieldsFacts | null
+  steps: {
+    key: string
+    text: string
+    role: string
+    item: { id: string; displayId: string; state: string } | null
+  }[]
+  itemsCreated: number
+  itemsPlanned: number
+  refinement: { id: string; status: string; requestedAt: string; proposalId: string | null } | null
+}
+
+/** hq's own limit on a spec's steps (`SPEC_LIMITS.steps`, apps/hq/src/intent/constants.ts). */
+const SPEC_MAX_STEPS = 12
+
+/** One spec as a caller that may read sees it: 200 or an error naming why. */
+export async function specOf(
+  reader: { get: (path: string) => Promise<Reply> },
+  ref: string,
+): Promise<SpecFacts> {
+  const reply = await reader.get(`/v1/specs/${ref}`)
+  if (reply.status !== 200) {
+    throw new Error(`reading spec ${ref}: hq answered ${replyText(reply)}`)
+  }
+  return reply.json as unknown as SpecFacts
+}
+
+/**
+ * The stand-in for the agent's refinement: it answers THIS run's request (the one of the spec it is
+ * given) with a proposal that is the spec's own fields and one more step, `refine-<n>`, role
+ * builder (the agent's `fakeSpecDrafter`, byte for byte, without reading the founder's words). It
+ * calls hq with the agent's key only: `list_spec_refinements`, `get_spec`, `propose_spec_refinement`.
+ * A live org can hold other founders' requests: it never answers one that is not this spec's.
+ */
+export function fakePlanner(agent: AgentApi) {
+  const send = async (path: string, body: unknown, what: string): Promise<Reply> => {
+    const reply = await agent.post(path, body)
+    if (reply.status !== 200) throw new Error(`${what}: hq answered ${replyText(reply)}`)
+    return reply
+  }
+  return {
+    async answer(spec: { id: string; slug: string }): Promise<{
+      refinementId: string
+      proposalId: string
+      stepKey: string
+    }> {
+      const listed = await agent.get("/v1/spec-refinements?status=requested")
+      if (listed.status !== 200) {
+        throw new Error(`list_spec_refinements: hq answered ${replyText(listed)}`)
+      }
+      const refinements = (listed.json.refinements ?? []) as { id: string; specId: string }[]
+      const refinement = refinements.find((refinement) => refinement.specId === spec.id)
+      if (!refinement) {
+        throw new Error(`no refinement request for this run's spec ${spec.slug}: nothing to answer`)
+      }
+      const read = await specOf(agent, spec.id)
+      if (!read.readable || read.fields === null) {
+        throw new Error("The spec cannot be read, so it cannot be refined.")
+      }
+      const { fields } = read
+      if (fields.steps.length >= SPEC_MAX_STEPS) {
+        throw new Error("The spec already has the most steps a spec may have.")
+      }
+      const taken = new Set(fields.steps.map((step) => step.key))
+      let n = fields.steps.length + 1
+      while (taken.has(`refine-${n}`)) n += 1
+      const stepKey = `refine-${n}`
+      const reply = await send(
+        `/v1/spec-refinements/${refinement.id}/proposal`,
+        {
+          title: read.title,
+          fields: {
+            ...fields,
+            steps: [
+              ...fields.steps,
+              { key: stepKey, text: "Address the refinement request", role: "builder" },
+            ],
+          },
+          reason: "Deterministic fake refinement",
+        },
+        "propose_spec_refinement",
+      )
+      return { refinementId: refinement.id, proposalId: reply.json.proposalId as string, stepKey }
+    },
+  }
+}
+
+/** The file types of a design (hq's `DESIGN_EXTENSIONS`). */
+export type DesignExtension = "svg" | "html" | "md"
+
+/** What a read of a design says (the fields the journeys look at; no file bytes). */
+export interface DesignFacts {
+  id: string
+  slug: string
+  name: string
+  path: string
+  repo: string
+  extension: DesignExtension
+  status: { state: "drafting" | "in_review" | "accepted"; label: string; tone: string }
+  openComments: number
+  newestVersion: number | null
+  versions: {
+    number: number
+    branch: string
+    headSha: string
+    summary: string
+    hasContent: boolean
+    pullRequest: {
+      number: number
+      url: string
+      state: string
+      mergedAt: string | null
+      headSha: string | null
+    } | null
+    moved: boolean
+    accepted: { by: string; at: string; headSha: string } | null
+  }[]
+  comments: {
+    id: string
+    number: number
+    versionNumber: number
+    anchor: { x: number; y: number } | null
+    body: string
+    author: "person" | "agent"
+    state: "open" | "waiting_for_you" | "resolved"
+    resolvedInVersion: number | null
+    replies: { id: string; body: string; author: string; inVersion: number | null }[]
+  }[]
+  counts: { open: number; resolved: number }
+}
+
+/** One design (by id or slug) as a caller that may read sees it: 200 or an error naming why. */
+export async function designOf(
+  reader: { get: (path: string) => Promise<Reply> },
+  ref: string,
+): Promise<DesignFacts> {
+  const reply = await reader.get(`/v1/designs/${ref}`)
+  if (reply.status !== 200) {
+    throw new Error(`reading design ${ref}: hq answered ${replyText(reply)}`)
+  }
+  return reply.json as unknown as DesignFacts
+}
+
+/** The signed-in founder's display name, which the design page prints after "Accepted by". */
+export async function nameOf(reader: { get: (path: string) => Promise<Reply> }): Promise<string> {
+  const session = await reader.get("/api/auth/get-session")
+  const name = (session.json.user as { name?: string } | undefined)?.name
+  if (!name) throw new Error("hq's get-session did not name the signed-in founder")
+  return name
+}
+
+/** The branch prefix the agent's designs carry (FACTORY_BRANCH_PREFIX's default); hq has no setting. */
+export const FAKE_BRANCH_PREFIX = "agent/"
+
+const MARKUP_ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+}
+/** A name is text, never markup. */
+const escapeMarkup = (text: string): string =>
+  text.replace(/[&<>"']/g, (c) => MARKUP_ESCAPES[c] ?? c)
+
+/**
+ * The file for a design named `name`, in the markup its extension calls for: the agent's
+ * `fakeDesignDrafter` output, inlined and escaped the same way (static markup, never a script).
+ */
+export function fakeDesignContent(name: string, extension: DesignExtension): string {
+  const safe = escapeMarkup(name)
+  if (extension === "svg") {
+    return (
+      // baseline:allow-next-line no-http-links the SVG namespace is an identifier, not a link
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">' +
+      `<title>${safe}</title>` +
+      '<rect width="1200" height="800" fill="#ffffff"/>' +
+      `<text x="60" y="120" font-size="48" fill="#111111">${safe}</text>` +
+      "</svg>"
+    )
+  }
+  if (extension === "html") return `<html><body><h1>${safe}</h1></body></html>`
+  return `# ${name.replace(/[\r\n]+/g, " ")}\n`
+}
+
+/** The design's file extension, from its path (`design/<slug>.<ext>`). */
+function extensionOf(path: string): DesignExtension {
+  const match = /\.(svg|html|md)$/.exec(path)
+  if (!match?.[1]) throw new Error(`Not a design path: ${path}`)
+  return match[1] as DesignExtension
+}
+
+/** Throws unless a repository is a synthetic one: the fakes never write for a real repository. */
+function assertSyntheticRepo(repo: string): void {
+  if (!repo.startsWith("acceptance/")) {
+    throw new Error(
+      `${repo} is not a synthetic repository (acceptance/...): the fake designer writes nothing for it`,
+    )
+  }
+}
+
+/** What the fake designer recorded: the design, the version and the pull request it opened. */
+export interface FakeDesign {
+  designId: string
+  slug: string
+  name: string
+  repo: string
+  extension: DesignExtension
+  versionNumber: number
+  branch: string
+  /** The head hq holds for the version. */
+  headSha: string
+  /** The pull request's number (the version's own, on a repository that exists nowhere). */
+  number: number
+}
+
+/**
+ * The stand-in for the agent's design work: it answers THIS run's design (by id) the way the
+ * agent's `fakeDesignDrafter` does, with the agent's key only (`list_design_requests`,
+ * `record_design_version`, `record_design_pull_request` open, `reply_design_comment`). It records
+ * the next version on `agent/design-<slug>-v<n>` with the file its design's extension calls for and
+ * an open pull request, and answers every open comment as resolved in that version (a departure
+ * from the drafter, whose last open comment asks the founder: with one comment the page could never
+ * read "1 resolved"). A live org can hold other designs' requests: it never touches another's. It
+ * refuses before any write when the design's repository is not synthetic.
+ */
+export function fakeDesigner(agent: AgentApi) {
+  const send = async (path: string, body: unknown, what: string): Promise<Reply> => {
+    const reply = await agent.post(path, body)
+    if (reply.status !== 200) throw new Error(`${what}: hq answered ${replyText(reply)}`)
+    return reply
+  }
+
+  /** `record_design_version`: the branch at a head, with the file and the summary. */
+  const recordVersion = (design: FakeDesign, headSha: string) =>
+    send(
+      `/v1/designs/${design.designId}/versions`,
+      {
+        branch: design.branch,
+        headSha,
+        summary: `Fake draft of ${design.slug} v${design.versionNumber}`,
+        content: fakeDesignContent(design.name, design.extension),
+        branchPrefix: FAKE_BRANCH_PREFIX,
+      },
+      "record_design_version",
+    )
+
+  /** `record_design_pull_request`: the pull request is open at this head. */
+  const recordPullRequest = (design: FakeDesign, headSha: string) =>
+    send(
+      "/v1/design-pull-requests",
+      { branch: design.branch, number: design.number, state: "open", headSha },
+      "record_design_pull_request",
+    )
+
+  return {
+    /** The next version of a design that waits for the agent, its pull request, and the answers. */
+    async draft(designId: string): Promise<FakeDesign> {
+      const listed = await agent.get("/v1/design-requests")
+      if (listed.status !== 200) {
+        throw new Error(`list_design_requests: hq answered ${replyText(listed)}`)
+      }
+      const requests = (listed.json.designs ?? []) as {
+        designId: string
+        slug: string
+        name: string
+        path: string
+        repo: string
+        nextVersion: number
+        openComments: { commentId: string; number: number }[]
+      }[]
+      const request = requests.find((request) => request.designId === designId)
+      if (!request) throw new Error(`no design request for ${designId}: nothing to draft`)
+      assertSyntheticRepo(request.repo)
+      const n = request.nextVersion
+      const design: FakeDesign = {
+        designId,
+        slug: request.slug,
+        name: request.name,
+        repo: request.repo,
+        extension: extensionOf(request.path),
+        versionNumber: n,
+        branch: `${FAKE_BRANCH_PREFIX}design-${request.slug}-v${n}`,
+        headSha: commitOf(`${request.repo}:${request.slug}:v${n}:head:1`),
+        number: n,
+      }
+      await recordVersion(design, design.headSha)
+      await recordPullRequest(design, design.headSha)
+      for (const comment of request.openComments) {
+        await send(
+          `/v1/design-comments/${comment.commentId}/replies`,
+          { body: `Fake reply to comment ${comment.number}`, inVersion: n, resolves: true },
+          "reply_design_comment",
+        )
+      }
+      return design
+    },
+
+    /** A push to the pull request: the event reports another head, which hq has not checked. */
+    async push(design: FakeDesign): Promise<string> {
+      const headSha = commitOf(`${design.headSha}:pushed`)
+      await recordPullRequest(design, headSha)
+      return headSha
+    },
+
+    /** The agent re-read the pull request at `headSha` and records the version there again. */
+    async record(design: FakeDesign, headSha: string): Promise<FakeDesign> {
+      await recordVersion(design, headSha)
+      return { ...design, headSha }
+    },
+  }
+}
+
+/** What an intent journey keeps so its ending can stop what it made. */
+export interface IntentRun {
+  /** The spec's slug once the browser made it (null: it never did). */
+  specSlug: string | null
+  /** The proposal the fake planner made (null: it never did). */
+  proposalId: string | null
+  /** The goal's name, which carries the run's tag (null: the journey never got to name one). */
+  goalName: string | null
+}
+
+/** The failure an ending raises: the journey's own error first, the cleanup's trouble beside it. */
+function endingFirst(
+  journeyError: { error: unknown } | null,
+  problems: string[],
+  what: string,
+): { error: unknown } | null {
+  const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  if (problems.length === 0) return journeyError
+  const left = new Error(`the journey left ${what} behind: ${problems.join("; ")}`)
+  if (!journeyError) return { error: left }
+  return {
+    error: new AggregateError(
+      [journeyError.error, left],
+      `${messageOf(journeyError.error)} (and ${left.message})`,
+      { cause: journeyError.error },
+    ),
+  }
+}
+
+/**
+ * Ends the intent journey: stops the items the spec's steps became (through `endWork`, a founder's
+ * decision), rejects the proposal it made if nobody decided it, drops its own goal, and names what
+ * hq cannot take back: a refinement request still `requested` waits for an agent for good. The goal
+ * (dropped) and the spec stay (hq has no delete). Call it after the journey's own try/catch, never from a `finally`.
+ */
+export async function endIntent(
+  founder: Pick<FounderClient, "get" | "post">,
+  run: IntentRun,
+  journeyError: { error: unknown } | null,
+): Promise<void> {
+  const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  const problems: string[] = []
+  const itemIds: string[] = []
+  if (run.specSlug !== null) {
+    try {
+      const spec = await specOf(founder, run.specSlug)
+      for (const step of spec.steps) if (step.item) itemIds.push(step.item.id)
+      if (spec.refinement?.status === "requested") {
+        problems.push(
+          "the refinement request is still requested: hq cannot cancel it, so it waits for an agent",
+        )
+      }
+    } catch (error) {
+      // A spec that was never made has nothing to stop.
+      if (!/hq answered 404/.test(messageOf(error))) {
+        problems.push(`reading the spec: ${messageOf(error)}`)
+      }
+    }
+  }
+  if (run.proposalId !== null) {
+    try {
+      const proposal = await proposalById(founder, run.proposalId)
+      if (proposal?.status === "pending") {
+        const rejected = await founder.post(`/v1/proposals/${run.proposalId}/decision`, {
+          decision: "reject",
+          note: "the acceptance run ended before it was decided",
+        })
+        if (rejected.status !== 200) problems.push(`rejecting the proposal: ${replyText(rejected)}`)
+      }
+    } catch (error) {
+      problems.push(`checking the proposal: ${messageOf(error)}`)
+    }
+  }
+  if (run.goalName !== null) {
+    // The run's own goal, found by its name (it holds the run's tag): left active it would stay the
+    // founders' default Intent view and count as an active goal for good, and hq has no delete.
+    try {
+      const listed = await founder.get("/v1/goals")
+      // A list hq does not answer is a goal left active for good, never "no goal to drop".
+      if (listed.status !== 200) {
+        problems.push(`listing the goals: ${replyText(listed)}`)
+      } else {
+        const goals = (listed.json.goals ?? []) as { id: string; name: string; state: string }[]
+        const goal = goals.find((goal) => goal.name === run.goalName)
+        if (goal && goal.state !== "dropped") {
+          const dropped = await founder.post(`/v1/goals/${goal.id}`, { state: "dropped" })
+          if (dropped.status !== 200) problems.push(`dropping the goal: ${replyText(dropped)}`)
+        }
+      }
+    } catch (error) {
+      problems.push(`dropping the goal: ${messageOf(error)}`)
+    }
+  }
+  const first = endingFirst(journeyError, problems, "intent state")
+  await endWork(founder, itemIds, first)
+}
+
+/**
+ * Ends the design journey: a design cannot be deleted or cancelled, so the ending only reads it and
+ * names one that is not accepted (left drafting it sits in the agent's work list, left in review it
+ * counts on the founders' Approvals badge). Call it after the journey's own try/catch.
+ */
+export async function endDesign(
+  founder: Pick<FounderClient, "get" | "post">,
+  designId: string | null,
+  journeyError: { error: unknown } | null,
+): Promise<void> {
+  const problems: string[] = []
+  if (designId !== null) {
+    try {
+      const design = await designOf(founder, designId)
+      if (design.status.state !== "accepted") {
+        problems.push(
+          `design ${design.slug} is left "${design.status.label}": hq has no delete or cancel for a ` +
+            "design, so it stays on the agent's work list or the founders' list until it is accepted",
+        )
+      }
+    } catch (error) {
+      problems.push(
+        `checking the design: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+  await endWork(founder, [], endingFirst(journeyError, problems, "a design"))
 }
