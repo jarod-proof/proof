@@ -1,7 +1,10 @@
 import type { z } from "zod"
 
+import type { GoalState } from "../../../src/intent/constants"
+import type { SpecFields } from "../../../src/intent/spec-body"
 import { errorFromReply, HqError } from "./errors"
 import {
+  acceptedReplySchema,
   type AttemptKind,
   type AttemptView,
   attemptViewSchema,
@@ -10,13 +13,26 @@ import {
   auditPageSchema,
   type AuditEventView,
   autonomyPolicySchema,
+  commentedReplySchema,
+  createdDesignSchema,
+  createdGoalSchema,
+  createdSpecSchema,
   createdWorkItemSchema,
   type Decision,
   decisionSchema,
+  type DesignDetail,
+  designDetailSchema,
+  type DesignVersionDetail,
+  designVersionDetailSchema,
+  designsReplySchema,
   type Digest,
   digestSchema,
   type FactoryStatus,
   factoryStatusSchema,
+  goalValueReplySchema,
+  goalsReplySchema,
+  itemsFromSpecSchema,
+  type ItemsFromSpec,
   type MergeVerdictView,
   mergeApprovalReplySchema,
   mergeVerdictSchema,
@@ -33,6 +49,8 @@ import {
   questionViewSchema,
   type ReadinessView,
   readinessSchema,
+  refinementRequestedSchema,
+  resolvedReplySchema,
   resumeReplySchema,
   retryReplySchema,
   revertReplySchema,
@@ -41,6 +59,8 @@ import {
   sessionReplySchema,
   type SetupReply,
   setupReplySchema,
+  specDetailSchema,
+  type SpecDetail,
   statusSchema,
   stateReplySchema,
   stoppedReplySchema,
@@ -53,7 +73,15 @@ import {
   workBoardSchema,
   workItemDetailSchema,
   workItemsPageSchema,
+  type CommentState,
+  type DesignSummary,
+  type GoalView,
 } from "./schemas"
+
+/** A goal's metric as a founder enters it: a number they read off, or the share of items done. */
+export type GoalMetricInput =
+  | { source: "founder"; label: string; unit: string; baseline: number; target: number }
+  | { source: "items_done"; label: string }
 
 export interface HqClient {
   /** GET /v1/status: the gate's probe. */
@@ -159,6 +187,83 @@ export interface HqClient {
     checkId: string
     journeyId?: string
   }): Promise<SetupReply>
+
+  // Intent (Phase 6). The reads are GETs; every write is a founder's, one POST per call, never
+  // retried by this client. There is no getGoal, updateGoal or editSpec: the screens read the list
+  // and a refinement is the in-app way to change a spec. The agent's operations have no method.
+  /** GET /v1/goals. */
+  listGoals(input?: { state?: GoalState }): Promise<{ goals: GoalView[] }>
+  /** GET /v1/specs/:specRef; `specRef` is the spec's id or its slug. */
+  getSpec(specRef: string): Promise<SpecDetail>
+  /** `bad-request` for a metric source hq has not connected (posthog) or baseline equal to target. */
+  createGoal(input: {
+    name: string
+    metric: GoalMetricInput
+    state?: GoalState
+    currentValue?: number
+  }): Promise<{ goalId: string }>
+  setGoalValue(input: {
+    goalId: string
+    value: number
+    note?: string
+  }): Promise<{ current: number; at: string }>
+  createSpec(input: {
+    goalId: string
+    slug: string
+    title: string
+    repo: string
+    fields: SpecFields
+  }): Promise<{ specId: string; slug: string; version: 1 }>
+  /** `conflict` while a request of the spec is still waiting for the agent. */
+  requestSpecRefinement(input: {
+    specId: string
+    instructions?: string
+  }): Promise<{ refinementId: string; status: "requested"; baseVersion: number }>
+  /** Idempotent: a second call creates nothing and lists the items the first made. */
+  createItemsFromSpec(specId: string): Promise<ItemsFromSpec>
+
+  // Designs (Phase 6).
+  /** GET /v1/designs. */
+  listDesigns(): Promise<{ designs: DesignSummary[] }>
+  /** GET /v1/designs/:designRef; `designRef` is the design's id or its slug. No file bytes. */
+  getDesign(designRef: string): Promise<DesignDetail>
+  /** GET /v1/designs/:designRef/versions/:number: the only read that carries the file. */
+  getDesignVersion(designRef: string, number: number): Promise<DesignVersionDetail>
+  requestDesign(input: {
+    name: string
+    slug: string
+    extension: "html" | "svg" | "md"
+    repo: string
+    brief?: string
+    specSlug?: string
+  }): Promise<{ designId: string }>
+  /**
+   * The founder's comment on a version, or, with `replyToCommentId`, a reply in that comment's
+   * thread. A founder's reply is THIS operation: `reply_design_comment` records an agent.
+   */
+  commentOnDesign(input: {
+    designId: string
+    body: string
+    anchor?: { x: number; y: number }
+    versionNumber?: number
+    replyToCommentId?: string
+  }): Promise<{ commentId: string | null; number: number | null; replyId: string | null }>
+  resolveDesignComment(input: {
+    commentId: string
+    resolved: boolean
+  }): Promise<{ state: CommentState }>
+  /** `conflict` for a stale head, no open pull request, a second accept. `note` is not stored. */
+  acceptDesignVersion(input: {
+    designId: string
+    versionNumber: number
+    headSha: string
+    note?: string
+  }): Promise<{
+    status: "accepted"
+    versionNumber: number
+    headSha: string
+    pullRequestUrl: string
+  }>
 }
 
 interface Call {
@@ -169,6 +274,7 @@ interface Call {
 }
 
 const itemPath = (itemId: string) => `/v1/work-items/${encodeURIComponent(itemId)}`
+const part = (ref: string | number) => encodeURIComponent(String(ref))
 
 /** A client of hq's REST API and sign-in. `baseUrl: ""` is same-origin, as the app runs. */
 export function createHqClient(opts: { baseUrl?: string; fetch?: typeof fetch } = {}): HqClient {
@@ -330,5 +436,55 @@ export function createHqClient(opts: { baseUrl?: string; fetch?: typeof fetch } 
       }),
     requestReadinessSetup: (input) =>
       get(setupReplySchema, { method: "POST", path: "/v1/readiness/setups", body: input }),
+    listGoals: (input = {}) =>
+      get(goalsReplySchema, { method: "GET", path: "/v1/goals", query: { state: input.state } }),
+    getSpec: (specRef) =>
+      get(specDetailSchema, { method: "GET", path: `/v1/specs/${part(specRef)}` }),
+    createGoal: (input) =>
+      get(createdGoalSchema, { method: "POST", path: "/v1/goals", body: input }),
+    setGoalValue: ({ goalId, ...body }) =>
+      get(goalValueReplySchema, {
+        method: "POST",
+        path: `/v1/goals/${part(goalId)}/values`,
+        body,
+      }),
+    createSpec: (input) =>
+      get(createdSpecSchema, { method: "POST", path: "/v1/specs", body: input }),
+    requestSpecRefinement: ({ specId, ...body }) =>
+      get(refinementRequestedSchema, {
+        method: "POST",
+        path: `/v1/specs/${part(specId)}/refinements`,
+        body,
+      }),
+    createItemsFromSpec: (specId) =>
+      get(itemsFromSpecSchema, { method: "POST", path: `/v1/specs/${part(specId)}/items` }),
+    listDesigns: () => get(designsReplySchema, { method: "GET", path: "/v1/designs" }),
+    getDesign: (designRef) =>
+      get(designDetailSchema, { method: "GET", path: `/v1/designs/${part(designRef)}` }),
+    getDesignVersion: (designRef, number) =>
+      get(designVersionDetailSchema, {
+        method: "GET",
+        path: `/v1/designs/${part(designRef)}/versions/${part(number)}`,
+      }),
+    requestDesign: (input) =>
+      get(createdDesignSchema, { method: "POST", path: "/v1/designs", body: input }),
+    commentOnDesign: ({ designId, ...body }) =>
+      get(commentedReplySchema, {
+        method: "POST",
+        path: `/v1/designs/${part(designId)}/comments`,
+        body,
+      }),
+    resolveDesignComment: ({ commentId, ...body }) =>
+      get(resolvedReplySchema, {
+        method: "POST",
+        path: `/v1/design-comments/${part(commentId)}/resolution`,
+        body,
+      }),
+    acceptDesignVersion: ({ designId, ...body }) =>
+      get(acceptedReplySchema, {
+        method: "POST",
+        path: `/v1/designs/${part(designId)}/accept`,
+        body,
+      }),
   }
 }

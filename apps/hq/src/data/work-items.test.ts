@@ -499,6 +499,14 @@ describe("work items (in-process Postgres)", () => {
       expect(row?.summary).toBe("a".repeat(299))
     })
 
+    it("createManualItem without a ref behaves as in Phase 4 (its tests pass unchanged)", async () => {
+      const input = { title: "Same", repo: "acme/web", founderId: "u1", now: NOW }
+      const a = await createManualItem(test.db, input)
+      const b = await createManualItem(test.db, input)
+      expect(b.itemId).not.toBe(a.itemId)
+      expect([a.displayId, b.displayId]).toEqual(["FAC-1", "FAC-2"])
+    })
+
     it("refuses an empty or over-long title and a bad repo", async () => {
       const base = { body: undefined, repo: "acme/web", founderId: "u1", now: NOW }
       for (const input of [

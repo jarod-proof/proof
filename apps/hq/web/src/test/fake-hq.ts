@@ -1,32 +1,43 @@
 import { z } from "zod"
 
+import { parseSpecBody } from "../../../src/intent/spec-body"
 import { digestPipelineStrict } from "../../../src/operations/work-schemas"
 import { ENTRY_KINDS } from "../api/schemas"
 import type {
   AuditEventView,
   AutonomyPolicyView,
+  DesignDetail,
   Digest,
   FactoryStatus,
+  GoalView,
   MergeVerdictView,
   Policy,
   PolicyChangeView,
   Proposal,
   ReadinessView,
   SessionUser,
+  SpecDetail,
   WorkBoard,
   WorkItemDetail,
 } from "../api/schemas"
 import { autonomyRoutes, isAutonomyPath } from "./fake-autonomy"
+import { designRoutes, designsWaitingOf, isUnroutedDesignPath } from "./fake-designs"
+import { intentCountsOf, intentRoutes, isUnroutedIntentPath } from "./fake-intent"
 import { isWorkPath, workCountsOf, workRoutes } from "./fake-work"
 import {
   autonomyPolicyFixture,
+  designFilesFixture,
+  designsFixture,
   digestFixture,
   factoryStatusFixture,
+  goalsFixture,
   policyFixture,
   readinessFixture,
+  specsFixture,
   workBoardFixture,
   workItemsFixture,
 } from "./fixtures"
+import { fakeClock } from "./strict"
 
 // A fake of hq for component tests. It answers with hq's real wire shapes and refusals; the
 // contract test (apps/hq/src/web-contract.test.ts) holds it to the real app, status by status.
@@ -71,6 +82,23 @@ export interface FakeHqState {
    * (`baseVersion` and `replaceUnreadable`) replaces it. A successful repair clears it.
    */
   autonomyUnreadable: { version: number } | null
+  /**
+   * The goals, specs and designs exactly as `list_goals`, `get_spec` and `get_design` answer them
+   * (the seed's world by default). A write changes them, the status counts (`intent`, `designs`)
+   * and, for create-items, the board, together; a fixture hq's own schema would refuse, or that
+   * disagrees with itself (a goal listing a spec the state lacks, a comment count that is not the
+   * comments), is a FakeHqError.
+   */
+  goals: GoalView[]
+  specs: SpecDetail[]
+  designs: DesignDetail[]
+  /** The stored file of each version, by design id and number: null is a version with no snapshot. */
+  designFiles: Record<string, Record<number, string | null>>
+  /**
+   * When a founder last asked a design for more: hq keeps it on the design and no reply carries it.
+   * Absent, the fake works it out from the design's status.
+   */
+  designRevisions: Record<string, string | null>
   /** What `get_readiness` answers; an attestation, a probe request and a setup change it. */
   readiness: ReadinessView
   /** `list_policy_changes`, newest first. */
@@ -146,6 +174,14 @@ const factoryStatusStrict = z.strictObject({
     .nullable(),
   // The kill switch, always sent: hq's own read of it, so it needs no readable policy.
   autonomy: z.strictObject({ paused: z.boolean() }),
+  // Intent: always sent too (the active goals, the specs awaiting items, who picks refinements up).
+  intent: z.strictObject({
+    activeGoals: z.number().int().min(0),
+    specsAwaitingItems: z.number().int().min(0),
+    pickup: z.enum(["dispatch", "ask"]),
+  }),
+  // Designs: always sent too (how many are in review, waiting for a founder).
+  designs: z.strictObject({ waitingForYou: z.number().int().min(0) }),
 })
 
 // get_digest's reply, as hq builds it: exactly these keys. `pipeline` is hq's own schema (strict at
@@ -269,6 +305,9 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
   const workBoard = initial.workBoard ?? workBoardFixture()
   const workItems = initial.workItems ?? workItemsFixture()
   const autonomy = initial.autonomy ?? autonomyPolicyFixture()
+  const goals = initial.goals ?? goalsFixture()
+  const specs = initial.specs ?? specsFixture()
+  const designs = initial.designs ?? designsFixture()
   const state: FakeHqState = {
     caller: "founder",
     user: { id: "user-1", email: "founder@example.com", name: "Founder" },
@@ -278,11 +317,18 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     factoryStatus: factoryStatusFixture({
       work: workCountsOf(workBoard, workItems),
       autonomy: { paused: autonomy.pause.paused },
+      intent: { ...intentCountsOf(goals, specs), pickup: "ask" },
+      designs: { waitingForYou: designsWaitingOf(designs) },
     }),
     digest: digestFixture(),
     policy: policyFixture(),
     workBoard,
     workItems,
+    goals,
+    specs,
+    designs,
+    designFiles: initial.designFiles ?? designFilesFixture(),
+    designRevisions: {},
     autonomy,
     autonomyUnreadable: null,
     readiness: readinessFixture(),
@@ -334,6 +380,40 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     },
   })
   autonomyApi.strict(false)
+  const fail = (message: string, record: boolean): never => {
+    const error = new FakeHqError(message)
+    if (record) fakeViolations.push(error)
+    throw error
+  }
+  const clock = fakeClock(() => state.factoryStatus.now)
+  /** The counts the status carries after a goal, a spec, an item or a design changed. */
+  const sync = () => {
+    const status = state.factoryStatus
+    state.factoryStatus = {
+      ...status,
+      ...(status.intent
+        ? { intent: { ...status.intent, ...intentCountsOf(state.goals, state.specs) } }
+        : {}),
+      ...(status.designs ? { designs: { waitingForYou: designsWaitingOf(state.designs) } } : {}),
+    }
+  }
+  const intentApi = intentRoutes({
+    state,
+    json,
+    appError,
+    fail,
+    clock,
+    sync,
+    // A step becomes a manual item in triage, as a founder's own request makes one: the work fake.
+    createItem: (body) => {
+      const route = work.match("POST", "/v1/work-items")
+      if (!route) throw new FakeHqError("the work fake has no create route")
+      return route.run(new URLSearchParams(), body)
+    },
+  })
+  intentApi.strict(false)
+  const designsApi = designRoutes({ state, json, appError, fail, clock, sync })
+  designsApi.strict(false)
 
   /**
    * An Origin from another site. An absent one passes on purpose: the fake stands in for the
@@ -430,6 +510,18 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
       )
     }
     const approve = body.decision === "approve"
+    // As hq's decide_proposal: a spec is approved only when its body parses strictly.
+    if (approve && proposal.kind === "spec") {
+      const parsed = parseSpecBody(proposal.body)
+      if (!parsed.ok) {
+        return appError(
+          400,
+          "BAD_REQUEST",
+          parsed.reason,
+          "A spec body is the fields of a spec and the text they render to, nothing else.",
+        )
+      }
+    }
     // The count get_factory_status reports follows the pending proposals.
     state.factoryStatus = {
       ...state.factoryStatus,
@@ -485,9 +577,20 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     const read = method === "GET" ? reads[path] : undefined
     const isDecision = method === "POST" && decision !== null
     const autonomyRoute = autonomyApi.match(method, path)
-    const workRoute = autonomyRoute ? null : work.match(method, path)
+    const intentRoute = autonomyRoute ? null : intentApi.match(method, path)
+    const designRoute = autonomyRoute || intentRoute ? null : designsApi.match(method, path)
+    const workRoute = autonomyRoute || intentRoute || designRoute ? null : work.match(method, path)
     // An unknown path or method is a 404 before anything asks who is calling.
-    if (!read && !isDecision && !workRoute && !autonomyRoute) {
+    if (!read && !isDecision && !workRoute && !autonomyRoute && !intentRoute && !designRoute) {
+      // The intent and design operations the app has no client method for (get_goal, update_goal,
+      // edit_spec, the agent's refinement and design operations): calling one is a bug in the app.
+      if (isUnroutedIntentPath(method, path) || isUnroutedDesignPath(method, path)) {
+        fakeViolations.push(
+          new FakeHqError(
+            `the app called ${method} ${path}, an intent or design path the fake has no route for`,
+          ),
+        )
+      }
       // The agent's own autonomy and readiness operations (check_attempt_start,
       // record_readiness_result) have no client method: calling one is a bug in the app too.
       if (isAutonomyPath(path)) {
@@ -536,6 +639,8 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
       if (!isRecord(body)) return appError(400, "BAD_REQUEST", "Body must be a JSON object")
     }
     if (autonomyRoute) return autonomyRoute.run(search, body as Record<string, unknown>)
+    if (intentRoute) return intentRoute.run(search, body as Record<string, unknown>)
+    if (designRoute) return designRoute.run(search, body as Record<string, unknown>)
     if (workRoute) return workRoute.run(search, body as Record<string, unknown>)
     if (read) return read()
     return decide(decodeURIComponent(decision?.[1] ?? ""), body as Record<string, unknown>)

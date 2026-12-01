@@ -12,6 +12,7 @@ import {
   entries,
   entryVersions,
 } from "../db/schema"
+import { guardSpecBody } from "./spec-guard"
 
 /** Who wrote a version: a person (a signed-in founder) or an agent (a key, an AI client). */
 export interface Author {
@@ -305,6 +306,7 @@ export function editEntry(
   return db.transaction(async (tx) => {
     const entry = await lockEntry(tx, input.id)
     if (!entry) throw new AppError("NOT_FOUND", "Entry not found")
+    guardSpecBody(entry.kind, input.body)
     const latest = await latestVersionNumber(tx, entry.id)
     if (latest !== input.baseVersion) {
       throw new AppError(

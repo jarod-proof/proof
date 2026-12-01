@@ -35,13 +35,16 @@ export function ProposalCard({ proposal, onDecide, pending, error }: ProposalCar
   const [note, setNote] = useState("")
 
   const text = proposal.body.text
+  // A spec is decided on all of its text: it is never cut, clamped or previewed.
+  const whole = proposal.kind === "spec"
   const long =
-    proposal.title.length > LONG_TITLE_CHARS ||
-    proposal.reason.length > LONG_REASON_CHARS ||
-    text.length > LONG_BODY_CHARS ||
-    text.split("\n").length > LONG_BODY_LINES
+    !whole &&
+    (proposal.title.length > LONG_TITLE_CHARS ||
+      proposal.reason.length > LONG_REASON_CHARS ||
+      text.length > LONG_BODY_CHARS ||
+      text.split("\n").length > LONG_BODY_LINES)
   const shownText =
-    !expanded && text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text
+    !whole && !expanded && text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text
   // One decision for the clamp and the toggle: text is cut only on a card that offers "Show all".
   // Under the thresholds above every field is short enough to show whole, at any width.
   const clamp = (lines: string) => (long && !expanded ? lines : "")

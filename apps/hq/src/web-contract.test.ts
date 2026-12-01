@@ -1,11 +1,12 @@
 // The fake of hq the component tests use (web/src/test/fake-hq.ts) must be as strict as hq: each
 // case below runs against the REAL app and against the fake, and both replies are parsed with the
 // same zod schemas the client uses and compared on status, error code and the keys of the body.
-import { sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 import { z } from "zod"
 
 import { seedAutonomy } from "../scripts/seed-autonomy.mjs"
+import { seedIntent } from "../scripts/seed-intent.mjs"
 import { seedWork } from "../scripts/seed-work.mjs"
 import { createHqClient, type HqClient } from "../web/src/api/client"
 import { errorFromReply, type HqError, type HqErrorKind } from "../web/src/api/errors"
@@ -15,9 +16,13 @@ import {
   autonomyPolicySchema,
   createdWorkItemSchema,
   decisionSchema,
+  designDetailSchema,
+  designSummarySchema,
+  designVersionDetailSchema,
   digestSchema,
   errorEnvelopeSchema,
   factoryStatusSchema,
+  goalViewSchema,
   mergeApprovalReplySchema,
   policySchema,
   proposalsPageSchema,
@@ -27,6 +32,7 @@ import {
   revertReplySchema,
   savedPolicyReplySchema,
   sessionReplySchema,
+  specDetailSchema,
   stateReplySchema,
   statusSchema,
   stoppedReplySchema,
@@ -49,6 +55,24 @@ import {
   validationStrict,
 } from "../web/src/test/fake-autonomy"
 import {
+  acceptedStrict,
+  commentedStrict,
+  createdDesignStrict,
+  designStrict,
+  designsStrict,
+  designVersionStrict,
+  resolvedStrict,
+} from "../web/src/test/fake-designs"
+import {
+  createdGoalStrict,
+  createdSpecStrict,
+  goalsStrict,
+  itemsStrict,
+  refinementStrict,
+  specStrict,
+  valueStrict,
+} from "../web/src/test/fake-intent"
+import {
   createFakeHq,
   digestStrict,
   type FakeHq,
@@ -58,21 +82,30 @@ import {
 } from "../web/src/test/fake-hq"
 import {
   autonomyPolicyFixture,
+  designFilesFixture,
+  designsFixture,
   digestFixture,
   digestPipelineFixture,
   emptyDigestPipeline,
   factoryStatusFixture,
+  goalsFixture,
   needsYouFixture,
   policyFixture,
   proposalFixture,
   readinessFixture,
+  specsFixture,
   workBoardFixture,
   workItemsFixture,
 } from "../web/src/test/fixtures"
 import { createHqHarness } from "./app.test.helpers"
+import { requestDesign, recordVersion } from "./data/designs"
+import { createGoal } from "./data/goals"
 import { insertPolicyVersion } from "./data/policy"
 import { resetWork, seedItem } from "./data/work.test.helpers"
-import { proposals, runs, spend } from "./db/schema"
+import { createProposal } from "./data/proposals"
+import { maximalSpecFields, specBody } from "./data/spec-guard.test.helpers"
+import { createSpec } from "./data/specs"
+import { entries, entryVersions, proposals, runs, spend } from "./db/schema"
 import { DEFAULT_POLICY } from "./policy/defaults"
 import { createLazyHq } from "./lazy-hq"
 
@@ -549,6 +582,96 @@ describe("the fake of hq is as strict as hq", () => {
     })
   })
 
+  it("web-contract: a spec proposal parses with the real app and with createFakeHq", async () => {
+    const body = specBody(maximalSpecFields)
+    // The agent's path (propose_entry) refuses a spec: the proposal is made the way Task 6 will.
+    const made = await createProposal(hq.db, {
+      kind: "spec",
+      slug: "contract-spec",
+      title: "A spec",
+      body,
+      reason: "refined",
+      proposer: { type: "agent", id: "key_1" },
+      now: new Date("2026-11-17T12:00:00Z"),
+    })
+    const cookie = await freshCookie("founder@example.com")
+    const real = await harnessFetch(hq.app, cookie)(`${BASE}/v1/proposals?status=pending`)
+    expect(real.status).toBe(200)
+    const realPage = proposalsPageSchema.parse(await real.json())
+    expect(realPage.proposals.find((p) => p.id === made.id)).toMatchObject({
+      kind: "spec",
+      body: { text: body.text },
+    })
+
+    fakeViolations.length = 0
+    const fake = createFakeHq({
+      caller: "founder",
+      proposals: [proposalFixture({ id: "spec-1", kind: "spec", slug: "contract-spec", body })],
+    })
+    const faked = await fake.fetch(`${BASE}/v1/proposals?status=pending`)
+    expect(faked.status).toBe(200)
+    const fakedPage = proposalsPageSchema.parse(await faked.json())
+    expect(fakedPage.proposals[0]).toMatchObject({ kind: "spec" })
+    expect(fakeViolations).toEqual([])
+  })
+
+  it("approving a malformed spec proposal is 400 BAD_REQUEST in both, and the proposal stays pending", async () => {
+    const id = crypto.randomUUID()
+    const bad = { ...specBody(), text: "Edited by hand." }
+    await hq.db.insert(proposals).values({
+      id,
+      entryId: null,
+      kind: "spec",
+      slug: `bad-${id.slice(0, 8)}`,
+      baseVersion: null,
+      title: "Bad spec",
+      body: bad,
+      reason: "seeded",
+      status: "pending",
+      proposedByType: "agent",
+      proposedById: "key_1",
+      runId: null,
+      createdAt: new Date("2026-11-17T12:00:00Z"),
+    })
+    const steps = [decide("approve", { status: 400, code: "BAD_REQUEST", schema: undefined })]
+    const cookie = await freshCookie("founder@example.com")
+    const real = await runSteps(steps, harnessFetch(hq.app, cookie), id)
+    fakeViolations.length = 0
+    const fake = createFakeHq({
+      caller: "founder",
+      proposals: [proposalFixture({ id: "spec-bad", kind: "spec", body: bad })],
+    })
+    const faked = await runSteps(steps, fake.fetch, "spec-bad")
+    expect({ statuses: faked.statuses, codes: faked.codes }).toEqual({
+      statuses: real.statuses,
+      codes: real.codes,
+    })
+    expect(real.statuses).toEqual([400])
+    expect(real.codes).toEqual(["BAD_REQUEST"])
+    expect(real.parsed.every(Boolean)).toBe(true)
+    expect(faked.parsed.every(Boolean)).toBe(true)
+    expect(faked.keys).toEqual(real.keys)
+    expect(faked.kinds).toEqual(real.kinds)
+    // The refusal's words are the founder's to read: message and hint match, not only the code.
+    const words = async (send: typeof fetch, proposalId: string) => {
+      const res = await send(`${BASE}/v1/proposals/${proposalId}/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision: "approve" }),
+      })
+      expect(res.status).toBe(400)
+      const { error } = (await res.json()) as { error: { message: string; hint?: string } }
+      return { message: error.message, hint: error.hint }
+    }
+    const realWords = await words(harnessFetch(hq.app, cookie), id)
+    const fakeWords = await words(fake.fetch, "spec-bad")
+    expect(realWords.message.length).toBeGreaterThan(0)
+    expect(fakeWords).toEqual(realWords)
+    const pending = await hq.db.select().from(proposals).where(sql`id = ${id}`)
+    expect(pending[0]?.status).toBe("pending")
+    expect(fake.state.proposals[0]?.status).toBe("pending")
+  })
+
   it("a refused boot is 503 with a string error on every path, in the real lazy hq and the fake", async () => {
     const refusedApp = createLazyHq(
       async () => {
@@ -1005,6 +1128,117 @@ describe("the fake answers get_factory_status as hq does", () => {
       expect(seen.status).toBe(503)
       expect(seen.text).toBe('{"error":"service unavailable"}')
       expect(errorFromReply(seen.status, seen.headers, seen.json).kind).toBe("refused")
+    }
+  })
+
+  it("the intent block: real hq and the fake agree on keys and values, and the fake refuses a block hq would never send", async () => {
+    const intentHq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    try {
+      const founder = await intentHq.signUp("founder@example.com")
+      const { goalId } = await createGoal(intentHq.db, {
+        name: "Activation",
+        metric: { source: "founder", label: "Activation", unit: "%", baseline: 38, target: 50 },
+        state: "active",
+        founderId: founder.userId,
+        now: new Date("2026-11-17T12:00:00Z"),
+      })
+      await createSpec(intentHq.db, {
+        goalId,
+        slug: "checklist",
+        title: "Checklist",
+        repo: "acme/web",
+        fields: maximalSpecFields,
+        founderId: founder.userId,
+        now: new Date("2026-11-17T12:00:00Z"),
+      })
+      const res = await harnessFetch(intentHq.app, founder.cookie)(`${BASE}/v1/factory/status`)
+      expect(res.status).toBe(200)
+      const real = (await res.json()) as FakeHqState["factoryStatus"]
+      expect(real.intent).toEqual({ activeGoals: 1, specsAwaitingItems: 1, pickup: "ask" })
+      // the client's schema reads it as it is
+      expect(factoryStatusSchema.parse(real).intent).toEqual(real.intent)
+      // the fake, holding hq's own reply, answers it back with the same keys and values
+      const fake = createFakeHq({ factoryStatus: real })
+      const back = (await (await fake.fetch(`${BASE}/v1/factory/status`)).json()) as typeof real
+      expect(back.intent).toEqual(real.intent)
+      expect(Object.keys(back.intent ?? {})).toEqual(Object.keys(real.intent ?? {}))
+      // ... and refuses what hq would never send (the fake's strict twin equals hq's shape)
+      const good = real.intent
+      if (!good) throw new Error("hq sent no intent")
+      for (const bad of [
+        { ...good, extra: 1 },
+        { activeGoals: good.activeGoals, specsAwaitingItems: good.specsAwaitingItems },
+        { ...good, pickup: "later" },
+        { ...good, activeGoals: -1 },
+        { ...good, specsAwaitingItems: 1.5 },
+      ]) {
+        const refusing = createFakeHq()
+        refusing.state.factoryStatus = { ...real, intent: bad } as typeof real
+        await expect(refusing.fetch(`${BASE}/v1/factory/status`)).rejects.toThrow()
+      }
+      const missing = createFakeHq()
+      const { intent: _gone, ...without } = real
+      missing.state.factoryStatus = without as typeof real
+      await expect(missing.fetch(`${BASE}/v1/factory/status`)).rejects.toThrow()
+      // Provoked on purpose: the setup's afterEach would otherwise fail this test.
+      fakeViolations.length = 0
+    } finally {
+      await intentHq.close()
+    }
+  })
+
+  it("the designs block: real hq and the fake agree on keys and values, and the fake refuses a block hq would never send", async () => {
+    const designsHq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    try {
+      const founder = await designsHq.signUp("founder@example.com")
+      const t0 = new Date("2026-11-17T12:00:00Z")
+      const { designId } = await requestDesign(designsHq.db, {
+        name: "Onboarding checklist",
+        slug: "onboarding-checklist",
+        extension: "svg",
+        repo: "acme/web",
+        founderId: founder.userId,
+        now: t0,
+      })
+      await recordVersion(designsHq.db, {
+        designRef: designId,
+        branch: "agent/design-onboarding-checklist-v1",
+        headSha: "a".repeat(40),
+        summary: "First draft",
+        content: null,
+        now: new Date(t0.getTime() + 60_000),
+      })
+      const res = await harnessFetch(designsHq.app, founder.cookie)(`${BASE}/v1/factory/status`)
+      expect(res.status).toBe(200)
+      const real = (await res.json()) as FakeHqState["factoryStatus"]
+      expect(real.designs).toEqual({ waitingForYou: 1 })
+      // the client's schema reads it as it is
+      expect(factoryStatusSchema.parse(real).designs).toEqual(real.designs)
+      // the fake, holding hq's own reply, answers it back with the same keys and values
+      const fake = createFakeHq({ factoryStatus: real })
+      const back = (await (await fake.fetch(`${BASE}/v1/factory/status`)).json()) as typeof real
+      expect(back.designs).toEqual(real.designs)
+      expect(Object.keys(back.designs ?? {})).toEqual(Object.keys(real.designs ?? {}))
+      // ... and refuses what hq would never send (the fake's strict twin equals hq's shape)
+      for (const bad of [
+        { waitingForYou: 1, extra: 1 },
+        {},
+        { waitingForYou: -1 },
+        { waitingForYou: 1.5 },
+        { waitingForYou: "1" },
+      ]) {
+        const refusing = createFakeHq()
+        refusing.state.factoryStatus = { ...real, designs: bad } as unknown as typeof real
+        await expect(refusing.fetch(`${BASE}/v1/factory/status`)).rejects.toThrow()
+      }
+      const missing = createFakeHq()
+      const { designs: _gone, ...without } = real
+      missing.state.factoryStatus = without as typeof real
+      await expect(missing.fetch(`${BASE}/v1/factory/status`)).rejects.toThrow()
+      // Provoked on purpose: the setup's afterEach would otherwise fail this test.
+      fakeViolations.length = 0
+    } finally {
+      await designsHq.close()
     }
   })
 
@@ -3413,5 +3647,858 @@ describe("a stored policy that does not read: the fake answers as hq does", () =
     expect(real.json.policy).toEqual(DEFAULT_POLICY)
     expect(faked.json.policy).toEqual(DEFAULT_POLICY)
     expect(fake.state.autonomyUnreadable).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Intent and designs (Phase 6). The real side is hq's app on PGlite with the world
+// scripts/seed-intent.mjs makes, plus the edge cases the cases below need (a spec that does not
+// read, a design whose pull request moved, one merged at a head nobody accepted, one with an
+// accepted version still unmerged); the fake starts each case from the REAL replies, so the same
+// request must answer the same status, error code, error kind, body keys and VALUES in both (times
+// and ids aside), refuse what hq refuses with hq's own words, and leave the same goals, specs,
+// designs, board and status behind. The agent's routes (record_design_version, reply_design_comment,
+// record_design_pull_request, list_design_requests, the refinement drafts) are real hq only: the app
+// has no client method for them, so the fake 404s them and records a violation.
+// ---------------------------------------------------------------------------------------------
+describe("the fake answers the intent and design routes as hq does", () => {
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  const cookies = {} as Record<Caller, string>
+  let founderId = ""
+  // a clock that ticks, so a comment really is later than the version it follows (hq's status rule)
+  let tick = 0
+  const clock = () => new Date(Date.parse("2026-11-17T09:00:00Z") + ++tick * 1000)
+  const NONE = "00000000-0000-4000-8000-000000000001"
+  const ids = {} as Record<
+    | "activation"
+    | "checkout"
+    | "billing"
+    | "linked"
+    | "specChecklist"
+    | "specCheckout"
+    | "specLegacy"
+    | "checklist"
+    | "notes"
+    | "empty"
+    | "moved"
+    | "merged"
+    | "noted"
+    | "twoAccepted"
+    | "twoOpen",
+    string
+  >
+  let comments: string[] = []
+
+  const realFetch = (as: Caller) => harnessFetch(hq.app, cookies[as])
+  const readJson = async (path: string): Promise<unknown> => {
+    const res = await realFetch("founder")(`${BASE}${path}`)
+    expect(res.status, path).toBe(200)
+    return res.json()
+  }
+  const post = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
+    const res = await realFetch("founder")(`${BASE}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    expect(res.status, `POST ${path}`).toBe(200)
+    return (await res.json()) as Record<string, unknown>
+  }
+  const SVG = (name: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>${name}</title></svg>`
+  const sha = (n: number) => n.toString(16).padStart(40, "0")
+
+  /** A design with one recorded version (and optionally its open pull request). */
+  async function designWith(slug: string, ext: "svg" | "md", pr?: number): Promise<string> {
+    const made = await post("/v1/designs", {
+      name: slug,
+      slug,
+      extension: ext,
+      repo: "acme/web",
+    })
+    const designId = made.designId as string
+    await post(`/v1/designs/${designId}/versions`, {
+      branch: `agent/design-${slug}-v1`,
+      headSha: sha(pr ?? 1),
+      summary: `First draft of ${slug}`,
+      content: ext === "svg" ? SVG(slug) : `# ${slug}`,
+    })
+    if (pr !== undefined) {
+      await post("/v1/design-pull-requests", {
+        branch: `agent/design-${slug}-v1`,
+        number: pr,
+        state: "open",
+        headSha: sha(pr),
+      })
+    }
+    return designId
+  }
+
+  beforeAll(async () => {
+    hq = await createHqHarness({ founderEmails: ["founder@example.com"], now: clock })
+    const founder = await hq.signUp("founder@example.com")
+    founderId = founder.userId
+    cookies.founder = founder.cookie
+    cookies["non-founder"] = (await hq.signUp("someone@example.com")).cookie
+    cookies["signed-out"] = ""
+    await seedIntent({ baseUrl: BASE, cookie: founder.cookie, fetch: realFetch("founder") })
+    const goals = goalsStrict.parse(await readJson("/v1/goals")).goals
+    const goalId = (name: string) => goals.find((g) => g.name === name)?.id as string
+    ids.activation = goalId("Onboarding activation")
+    ids.checkout = goalId("Fewer checkout drop-offs")
+    ids.billing = goalId("Self-serve billing")
+    ids.specChecklist = specStrict.parse(await readJson("/v1/specs/onboarding-checklist")).id
+    ids.specCheckout = specStrict.parse(await readJson("/v1/specs/checkout-summary")).id
+    const listed = designsStrict.parse(await readJson("/v1/designs")).designs
+    ids.checklist = listed.find((d) => d.slug === "onboarding-checklist")?.id as string
+    ids.notes = listed.find((d) => d.slug === "onboarding-notes")?.id as string
+    comments = designStrict
+      .parse(await readJson("/v1/designs/onboarding-checklist"))
+      .comments.map((c) => c.id)
+
+    // a goal that reads its linked items, one the cases may enter values for no
+    ids.linked = (
+      await post("/v1/goals", {
+        name: "Linked items goal",
+        metric: { source: "items_done", label: "Items done" },
+      })
+    ).goalId as string
+    // a spec whose newest body does not read (a legacy row): fields and steps are empty
+    const legacy = await post("/v1/specs", {
+      goalId: ids.billing,
+      slug: "legacy-spec",
+      title: "Legacy spec",
+      repo: "acme/web",
+      fields: specStrict.parse(await readJson("/v1/specs/onboarding-checklist")).fields,
+    })
+    ids.specLegacy = legacy.specId as string
+    const [entry] = await hq.db.select().from(entries).where(eq(entries.slug, "legacy-spec"))
+    await hq.db.insert(entryVersions).values({
+      id: crypto.randomUUID(),
+      entryId: (entry as { id: string }).id,
+      version: 2,
+      title: "Legacy spec",
+      body: { text: "not a spec" },
+      source: null,
+      authorType: "agent",
+      authorId: "legacy",
+      runId: null,
+      createdAt: clock(),
+    })
+    // a design with no version yet, one whose pull request moved, one merged at a head nobody
+    // accepted, one ready for a note, and one with an accepted version still unmerged
+    ids.empty = (
+      await post("/v1/designs", {
+        name: "Empty",
+        slug: "empty-case",
+        extension: "md",
+        repo: "acme/web",
+      })
+    ).designId as string
+    ids.moved = await designWith("moved-case", "md", 301)
+    await post("/v1/design-pull-requests", {
+      branch: "agent/design-moved-case-v1",
+      number: 301,
+      state: "open",
+      headSha: sha(9301),
+    })
+    ids.merged = await designWith("merged-case", "svg", 302)
+    await post("/v1/design-pull-requests", {
+      branch: "agent/design-merged-case-v1",
+      number: 302,
+      state: "merged",
+      headSha: sha(302),
+    })
+    ids.noted = await designWith("noted-case", "svg", 303)
+    ids.twoAccepted = await designWith("two-case", "md", 304)
+    await post(`/v1/designs/${ids.twoAccepted}/accept`, { versionNumber: 1, headSha: sha(304) })
+    await post(`/v1/designs/${ids.twoAccepted}/versions`, {
+      branch: "agent/design-two-case-v2",
+      headSha: sha(305),
+      summary: "Second draft",
+      content: "# two",
+    })
+    await post("/v1/design-pull-requests", {
+      branch: "agent/design-two-case-v2",
+      number: 305,
+      state: "open",
+      headSha: sha(305),
+    })
+    ids.twoOpen = ids.twoAccepted
+  })
+  afterAll(async () => {
+    await hq.close()
+  })
+
+  /** A fake that starts exactly where the real hq is now, who it signs in as included. */
+  async function fakeFromReal(as: Caller): Promise<FakeHq> {
+    const goals = goalsStrict.parse(await readJson("/v1/goals")).goals
+    const specs = await Promise.all(
+      goals
+        .flatMap((g) => g.specs.map((s) => s.slug))
+        .map(async (slug) => specStrict.parse(await readJson(`/v1/specs/${slug}`))),
+    )
+    const listed = designsStrict.parse(await readJson("/v1/designs")).designs
+    const designs = await Promise.all(
+      listed.map(async (d) => designStrict.parse(await readJson(`/v1/designs/${d.id}`))),
+    )
+    const designFiles: Record<string, Record<number, string | null>> = {}
+    for (const d of designs) {
+      designFiles[d.id] = {}
+      for (const v of d.versions) {
+        designFiles[d.id]![v.number] = designVersionStrict.parse(
+          await readJson(`/v1/designs/${d.id}/versions/${v.number}`),
+        ).content
+      }
+    }
+    const board = workBoardSchema.parse(await readJson("/v1/work/board"))
+    const workListed = workItemsPageSchema.parse(await readJson("/v1/work-items?limit=100"))
+    const items = Object.fromEntries(
+      await Promise.all(
+        workListed.items.map(async (i) => [
+          i.id,
+          workItemDetailSchema.parse(await readJson(`/v1/work-items/${i.id}`)),
+        ]),
+      ),
+    )
+    return createFakeHq({
+      caller: as,
+      user: { id: founderId, email: "founder@example.com", name: "founder@example.com" },
+      goals,
+      specs,
+      designs,
+      designFiles,
+      workBoard: board,
+      workItems: items,
+      factoryStatus: (await readJson("/v1/factory/status")) as FakeHqState["factoryStatus"],
+    })
+  }
+
+  async function run(steps: AStep[], send: typeof fetch) {
+    const out: {
+      status: number
+      code: string | null
+      kind: HqErrorKind | null
+      keys: string[]
+      body: unknown
+      schemaOk: boolean
+    }[] = []
+    for (const step of steps) {
+      const init: RequestInit = { method: step.method, headers: { ...step.headers } }
+      if (step.method === "POST" && step.body !== undefined) {
+        ;(init.headers as Record<string, string>)["content-type"] ??= "application/json"
+        init.body = typeof step.body === "string" ? step.body : JSON.stringify(step.body)
+      }
+      const seen = await observe(await send(`${BASE}${step.path}`, init))
+      out.push({
+        status: seen.status,
+        code: errorCodeOf(seen.body),
+        kind: seen.status >= 400 ? errorFromReply(seen.status, seen.headers, seen.json).kind : null,
+        keys: keySet(seen.body),
+        body: normalized(seen.body),
+        schemaOk:
+          seen.status === 200 && step.schema ? step.schema.safeParse(seen.body).success : true,
+      })
+    }
+    return out
+  }
+
+  /** Every place a founder's decision shows up. */
+  async function afterPaths(): Promise<string[]> {
+    const specs = (await readJson("/v1/goals")) as { goals: { specs: { slug: string }[] }[] }
+    const designs = (await readJson("/v1/designs")) as { designs: { slug: string }[] }
+    return [
+      "/v1/goals",
+      "/v1/designs",
+      "/v1/factory/status",
+      "/v1/work/board",
+      ...specs.goals.flatMap((g) => g.specs.map((s) => `/v1/specs/${s.slug}`)),
+      ...designs.designs.map((d) => `/v1/designs/${d.slug}`),
+    ]
+  }
+
+  /**
+   * One case: the fake starts from the real state, both run the steps, and each must answer them as
+   * `expected` says, answer each other value for value, and leave the same state behind.
+   */
+  async function compare(as: Caller, steps: AStep[], opts: { after?: boolean } = {}) {
+    const fake = await fakeFromReal(as)
+    const real = await run(steps, realFetch(as))
+    const faked = await run(steps, fake.fetch)
+    const expected = steps.map((s) => ({ status: s.status, code: s.code }))
+    expect(
+      real.map((r) => ({ status: r.status, code: r.code })),
+      "real",
+    ).toEqual(expected)
+    expect(
+      faked.map((r) => ({ status: r.status, code: r.code })),
+      "fake",
+    ).toEqual(expected)
+    expect(real.every((r) => r.schemaOk)).toBe(true)
+    expect(faked.every((r) => r.schemaOk)).toBe(true)
+    steps.forEach((step, i) => {
+      if (step.kind) expect(real[i]?.kind, step.path).toBe(step.kind)
+    })
+    expect(faked.map((r) => r.kind)).toEqual(real.map((r) => r.kind))
+    expect(faked.map((r) => r.keys)).toEqual(real.map((r) => r.keys))
+    steps.forEach((step, i) => {
+      expect(faked[i]?.body, `${step.method} ${step.path}`).toEqual(real[i]?.body)
+    })
+    if (opts.after !== false && as === "founder") {
+      for (const path of await afterPaths()) {
+        const realAfter = normalized(await readJson(path))
+        const fakeRes = await fake.fetch(`${BASE}${path}`)
+        expect(fakeRes.status, path).toBe(200)
+        expect(normalized(await fakeRes.json()), `after: ${path}`).toEqual(realAfter)
+      }
+    }
+  }
+
+  const get = (path: string, extra: Partial<AStep> = {}): AStep => ({
+    method: "GET",
+    path,
+    ...aok,
+    ...extra,
+  })
+  const send = (path: string, body: unknown, extra: Partial<AStep> = {}): AStep => ({
+    method: "POST",
+    path,
+    body,
+    ...aok,
+    ...extra,
+  })
+  const founderMetric = {
+    source: "founder",
+    label: "Signups a week",
+    unit: "signups",
+    baseline: 100,
+    target: 150,
+  }
+
+  it("the reads: goals (with a state), specs by slug and by id (readable and not), designs by slug and by id, and every version with its file", async () => {
+    await compare("founder", [
+      get("/v1/goals", { schema: goalsStrict }),
+      get("/v1/goals?state=active", { schema: goalsStrict }),
+      get("/v1/goals?state=draft", { schema: goalsStrict }),
+      get("/v1/goals?state=achieved", { schema: goalsStrict }),
+      get("/v1/goals?state=nope", a400),
+      get("/v1/specs/onboarding-checklist", { schema: specStrict }),
+      get(`/v1/specs/${ids.specCheckout}`, { schema: specStrict }),
+      get("/v1/specs/legacy-spec", { schema: specStrict }),
+      get("/v1/specs/nope", a404),
+      get("/v1/designs", { schema: designsStrict }),
+      get("/v1/designs/onboarding-checklist", { schema: designStrict }),
+      get(`/v1/designs/${ids.notes}`, { schema: designStrict }),
+      get("/v1/designs/empty-case", { schema: designStrict }),
+      get("/v1/designs/moved-case", { schema: designStrict }),
+      get("/v1/designs/merged-case", { schema: designStrict }),
+      get("/v1/designs/two-case", { schema: designStrict }),
+      get("/v1/designs/nope", a404),
+      get("/v1/designs/onboarding-checklist/versions/1", { schema: designVersionStrict }),
+      get("/v1/designs/onboarding-checklist/versions/3", { schema: designVersionStrict }),
+      get("/v1/designs/onboarding-notes/versions/1", { schema: designVersionStrict }),
+      get("/v1/designs/onboarding-notes/versions/2", { schema: designVersionStrict }),
+      get("/v1/designs/two-case/versions/2", { schema: designVersionStrict }),
+      get("/v1/designs/onboarding-checklist/versions/9", a404),
+      get("/v1/designs/onboarding-checklist/versions/0", a400),
+      get("/v1/designs/onboarding-checklist/versions/x", a400),
+      get("/v1/designs/onboarding-checklist/versions/1.5", a400),
+      get("/v1/designs/nope/versions/1", a404),
+    ])
+  })
+
+  it("a path nobody serves is a 404 in both, and the unknown-method case too", async () => {
+    await compare("founder", [
+      get("/v1/designs/onboarding-checklist/nothing", a404),
+      get("/v1/specs/onboarding-checklist/nothing", a404),
+      get("/v1/goals/x/y/z", a404),
+      get("/v1/design-nothing", a404),
+    ])
+  })
+
+  it("create_goal, set_goal_value and the refusals of both", async () => {
+    await compare("founder", [
+      send(
+        "/v1/goals",
+        { name: "Signups", metric: founderMetric, currentValue: 120 },
+        { schema: createdGoalStrict },
+      ),
+      send(
+        "/v1/goals",
+        { name: "Drafty", metric: founderMetric, state: "draft" },
+        { schema: createdGoalStrict },
+      ),
+      send(
+        "/v1/goals",
+        { name: "Shipping", metric: { source: "items_done", label: "Shipped" } },
+        { schema: createdGoalStrict },
+      ),
+      send(
+        "/v1/goals",
+        {
+          name: "Shipping 2",
+          metric: { source: "posthog", label: "x", unit: "%", baseline: 1, target: 2 },
+        },
+        a400,
+      ),
+      send("/v1/goals", { name: "Same", metric: { ...founderMetric, target: 100 } }, a400),
+      send("/v1/goals", { name: "  ", metric: founderMetric }, a400),
+      send("/v1/goals", { name: "x".repeat(121), metric: founderMetric }, a400),
+      send("/v1/goals", { name: "Odd", metric: founderMetric, state: "nope" }, a400),
+      send(
+        "/v1/goals",
+        { name: "Odd", metric: { source: "items_done", label: "x" }, currentValue: 5 },
+        a400,
+      ),
+      send("/v1/goals", { name: "Odd" }, a400),
+      send("/v1/goals", { name: "Odd", metric: { ...founderMetric, baseline: "1" } }, a400),
+      send(
+        `/v1/goals/${ids.activation}/values`,
+        { value: 45, note: "after the launch" },
+        { schema: valueStrict },
+      ),
+      send(`/v1/goals/${ids.checkout}/values`, { value: 95 }, { schema: valueStrict }),
+      send(`/v1/goals/${ids.activation}/values`, { value: 46, note: "x".repeat(301) }, a400),
+      // a NUL cannot be stored: each field is refused in hq's words (compared value for value)
+      send(`/v1/goals/${ids.activation}/values`, { value: 46, note: "a\u0000b" }, a400),
+      send("/v1/goals", { name: "a\u0000b", metric: founderMetric }, a400),
+      send(
+        "/v1/goals",
+        { name: "Nul label", metric: { ...founderMetric, label: "a\u0000b" } },
+        a400,
+      ),
+      send("/v1/goals", { name: "Nul unit", metric: { ...founderMetric, unit: "a\u0000b" } }, a400),
+      send(`/v1/goals/${ids.activation}/values`, { value: "46" }, a400),
+      send(`/v1/goals/${ids.activation}/values`, {}, a400),
+      send(`/v1/goals/${ids.linked}/values`, { value: 5 }, a400),
+      send("/v1/goals/nope/values", { value: 5 }, a404),
+    ])
+  })
+
+  it("create_spec, request_spec_refinement and create_items_from_spec (200 then the same), and the refusals of each", async () => {
+    const fields = specStrict.parse(await readJson("/v1/specs/checkout-summary")).fields
+    await compare("founder", [
+      send(
+        "/v1/specs",
+        {
+          goalId: ids.billing,
+          slug: "billing-portal",
+          title: "Billing portal",
+          repo: "acme/web",
+          fields,
+        },
+        { schema: createdSpecStrict },
+      ),
+      send(
+        "/v1/specs",
+        { goalId: ids.billing, slug: "billing-portal", title: "Again", repo: "acme/web", fields },
+        a409,
+      ),
+      send(
+        "/v1/specs",
+        { goalId: "nope", slug: "other", title: "Other", repo: "acme/web", fields },
+        a404,
+      ),
+      send(
+        "/v1/specs",
+        { goalId: ids.billing, slug: "Bad Slug", title: "Other", repo: "acme/web", fields },
+        a400,
+      ),
+      send(
+        "/v1/specs",
+        { goalId: ids.billing, slug: "other", title: " ", repo: "acme/web", fields },
+        a400,
+      ),
+      send(
+        "/v1/specs",
+        { goalId: ids.billing, slug: "other", title: "Other", repo: "nope", fields },
+        a400,
+      ),
+      send(
+        "/v1/specs",
+        {
+          goalId: ids.billing,
+          slug: "other",
+          title: "Other",
+          repo: "acme/web",
+          fields: { ...fields, checks: [] },
+        },
+        a400,
+      ),
+      send(
+        `/v1/specs/${ids.specCheckout}/refinements`,
+        { instructions: "Add a rollback step." },
+        { schema: refinementStrict },
+      ),
+      send(`/v1/specs/${ids.specCheckout}/refinements`, {}, a409),
+      send(`/v1/specs/${ids.specChecklist}/refinements`, {}, { schema: refinementStrict }),
+      send("/v1/specs/nope/refinements", {}, a404),
+      send(`/v1/specs/${ids.specLegacy}/refinements`, { instructions: "x".repeat(2001) }, a400),
+      send(`/v1/specs/${ids.specLegacy}/refinements`, { instructions: "   " }, a400),
+      send(`/v1/specs/${ids.specChecklist}/items`, {}, { schema: itemsStrict }),
+      send(`/v1/specs/${ids.specChecklist}/items`, {}, { schema: itemsStrict }),
+      send(`/v1/specs/${ids.specCheckout}/items`, {}, { schema: itemsStrict }),
+      send(`/v1/specs/${ids.specLegacy}/items`, {}, a400),
+      send("/v1/specs/nope/items", {}, a404),
+    ])
+  })
+
+  it("request_design, comment_on_design (a pin, a reply, a version) and resolve_design_comment, and the refusals of each", async () => {
+    await compare("founder", [
+      send(
+        "/v1/designs",
+        {
+          name: "Invoice list",
+          slug: "invoice-list",
+          extension: "svg",
+          repo: "acme/web",
+          brief: "A list.",
+        },
+        { schema: createdDesignStrict },
+      ),
+      send(
+        "/v1/designs",
+        {
+          name: "With spec",
+          slug: "with-spec",
+          extension: "html",
+          repo: "Acme/Web",
+          specSlug: "onboarding-checklist",
+        },
+        { schema: createdDesignStrict },
+      ),
+      send(
+        "/v1/designs",
+        { name: "Again", slug: "invoice-list", extension: "svg", repo: "acme/web" },
+        a409,
+      ),
+      send(
+        "/v1/designs",
+        { name: "Bad", slug: "Bad Slug", extension: "svg", repo: "acme/web" },
+        a400,
+      ),
+      send("/v1/designs", { name: "Bad", slug: "bad", extension: "txt", repo: "acme/web" }, a400),
+      send("/v1/designs", { name: "Bad", slug: "bad", extension: "svg", repo: "nope" }, a400),
+      send("/v1/designs", { name: " ", slug: "bad", extension: "svg", repo: "acme/web" }, a400),
+      send(
+        "/v1/designs",
+        { name: "Bad", slug: "bad", extension: "svg", repo: "acme/web", specSlug: "nope" },
+        a404,
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Rounder corners.", anchor: { x: 5, y: 95 } },
+        { schema: commentedStrict },
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "On the first version.", anchor: { x: 0, y: 100 }, versionNumber: 1 },
+        { schema: commentedStrict },
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "No pin." },
+        { schema: commentedStrict },
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Yes, bring it back.", replyToCommentId: comments[4] },
+        { schema: commentedStrict },
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Reply with a pin", replyToCommentId: comments[4], anchor: { x: 1, y: 1 } },
+        a400,
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Reply with a version", replyToCommentId: comments[4], versionNumber: 1 },
+        a400,
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Reply to nobody", replyToCommentId: NONE },
+        a404,
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Version 99", versionNumber: 99 },
+        a404,
+      ),
+      send(`/v1/designs/${ids.checklist}/comments`, { body: "Version 0", versionNumber: 0 }, a400),
+      send(`/v1/designs/${ids.checklist}/comments`, { body: "   " }, a400),
+      send(`/v1/designs/${ids.checklist}/comments`, { body: "x".repeat(2001) }, a400),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Off the page", anchor: { x: 101, y: 5 } },
+        a400,
+      ),
+      send(
+        `/v1/designs/${ids.checklist}/comments`,
+        { body: "Half a percent", anchor: { x: 1.5, y: 5 } },
+        a400,
+      ),
+      send(`/v1/designs/${ids.empty}/comments`, { body: "Nothing to comment on yet" }, a400),
+      send(`/v1/designs/${NONE}/comments`, { body: "Nobody home" }, a404),
+      send("/v1/designs/nope/comments", { body: "Not a uuid" }, a400),
+      send(
+        `/v1/design-comments/${comments[0]}/resolution`,
+        { resolved: false },
+        { schema: resolvedStrict },
+      ),
+      send(
+        `/v1/design-comments/${comments[0]}/resolution`,
+        { resolved: true },
+        { schema: resolvedStrict },
+      ),
+      send(
+        `/v1/design-comments/${comments[0]}/resolution`,
+        { resolved: true },
+        { schema: resolvedStrict },
+      ),
+      send(
+        `/v1/design-comments/${comments[4]}/resolution`,
+        { resolved: true },
+        { schema: resolvedStrict },
+      ),
+      send(
+        `/v1/design-comments/${comments[4]}/resolution`,
+        { resolved: false },
+        { schema: resolvedStrict },
+      ),
+      send(`/v1/design-comments/${NONE}/resolution`, { resolved: true }, a404),
+      send("/v1/design-comments/nope/resolution", { resolved: true }, a400),
+      send(`/v1/design-comments/${comments[0]}/resolution`, { resolved: "yes" }, a400),
+      send(`/v1/design-comments/${comments[0]}/resolution`, {}, a400),
+    ])
+  })
+
+  it("accept_design_version: 200 then 409, a wrong head, no pull request, a moved one, a merged one, one more accepted, the note", async () => {
+    const checklist = designStrict.parse(await readJson("/v1/designs/onboarding-checklist"))
+    const head = checklist.versions[2]?.headSha as string
+    const v2 = checklist.versions[1]?.headSha as string
+    await compare("founder", [
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 2, headSha: v2 }, a409),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 3, headSha: v2 }, a409),
+      send(
+        `/v1/designs/${ids.checklist}/accept`,
+        { versionNumber: 3, headSha: head.toUpperCase() },
+        { schema: acceptedStrict },
+      ),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 3, headSha: head }, a409),
+      send(`/v1/designs/${ids.moved}/accept`, { versionNumber: 1, headSha: sha(301) }, a409),
+      send(`/v1/designs/${ids.merged}/accept`, { versionNumber: 1, headSha: sha(302) }, a409),
+      send(`/v1/designs/${ids.twoOpen}/accept`, { versionNumber: 2, headSha: sha(305) }, a409),
+      send(`/v1/designs/${ids.twoOpen}/accept`, { versionNumber: 1, headSha: sha(304) }, a409),
+      send(
+        `/v1/designs/${ids.noted}/accept`,
+        { versionNumber: 1, headSha: sha(303), note: "Ship this one." },
+        { schema: acceptedStrict },
+      ),
+      send(`/v1/designs/${ids.empty}/accept`, { versionNumber: 1, headSha: sha(1) }, a404),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 9, headSha: head }, a404),
+      send(`/v1/designs/${NONE}/accept`, { versionNumber: 1, headSha: head }, a404),
+      send("/v1/designs/nope/accept", { versionNumber: 1, headSha: head }, a400),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 0, headSha: head }, a400),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 3, headSha: "abc1234" }, a400),
+      send(
+        `/v1/designs/${ids.checklist}/accept`,
+        { versionNumber: 3, headSha: "z".repeat(40) },
+        a400,
+      ),
+      send(`/v1/designs/${ids.checklist}/accept`, { versionNumber: 3 }, a400),
+      send(
+        `/v1/designs/${ids.noted}/accept`,
+        { versionNumber: 1, headSha: sha(303), note: "x".repeat(301) },
+        a400,
+      ),
+    ])
+  })
+
+  it("a comment after an accept reopens the design as the status rule says, and a resolved last comment leaves it in review", async () => {
+    const reopened = await designWith("reopen-case", "svg", 306)
+    await compare("founder", [
+      get("/v1/designs/reopen-case", { schema: designStrict }),
+      send(
+        `/v1/designs/${reopened}/accept`,
+        { versionNumber: 1, headSha: sha(306) },
+        { schema: acceptedStrict },
+      ),
+      get("/v1/designs/reopen-case", { schema: designStrict }),
+      send(
+        `/v1/designs/${reopened}/comments`,
+        { body: "One more thing.", anchor: { x: 10, y: 10 } },
+        { schema: commentedStrict },
+      ),
+      get("/v1/designs/reopen-case", { schema: designStrict }),
+      get("/v1/designs", { schema: designsStrict }),
+      send(`/v1/designs/${reopened}/accept`, { versionNumber: 1, headSha: sha(306) }, a409),
+    ])
+  })
+
+  it("every founder write, signed out (401), as a non-founder (403) and with a foreign Origin (403, untrusted-origin), and the reads without a session", async () => {
+    const writes: [string, unknown][] = [
+      ["/v1/goals", { name: "Nope", metric: founderMetric }],
+      [`/v1/goals/${ids.activation}/values`, { value: 40 }],
+      [
+        "/v1/specs",
+        { goalId: ids.billing, slug: "nope", title: "Nope", repo: "acme/web", fields: {} },
+      ],
+      [`/v1/specs/${ids.specChecklist}/refinements`, {}],
+      [`/v1/specs/${ids.specChecklist}/items`, {}],
+      ["/v1/designs", { name: "Nope", slug: "nope", extension: "svg", repo: "acme/web" }],
+      [`/v1/designs/${ids.checklist}/comments`, { body: "Nope" }],
+      [`/v1/design-comments/${comments[0]}/resolution`, { resolved: true }],
+      [`/v1/designs/${ids.checklist}/accept`, { versionNumber: 3, headSha: sha(1) }],
+    ]
+    const reads = [
+      "/v1/goals",
+      "/v1/specs/onboarding-checklist",
+      "/v1/designs",
+      "/v1/designs/onboarding-checklist",
+      "/v1/designs/onboarding-checklist/versions/1",
+    ]
+    await compare("signed-out", [
+      ...writes.map(([path, body]) =>
+        send(path, body, { status: 401, code: "UNAUTHORIZED", kind: "unauthorized" }),
+      ),
+      ...reads.map((path) =>
+        get(path, { status: 401, code: "UNAUTHORIZED", kind: "unauthorized" }),
+      ),
+    ])
+    await compare("non-founder", [
+      ...writes.map(([path, body]) => send(path, body, { ...a403, kind: "forbidden" })),
+      ...reads.map((path) => get(path, { ...a403, kind: "forbidden" })),
+      // a non-founder is refused before the origin check and before the body is read
+      send(writes[0]?.[0] as string, "not json", { ...a403, kind: "forbidden" }),
+      send(writes[0]?.[0] as string, writes[0]?.[1], {
+        ...a403,
+        kind: "forbidden",
+        headers: { origin: ORIGIN_EVIL },
+      }),
+    ])
+    await compare("founder", [
+      ...writes.map(([path, body]) =>
+        send(path, body, { ...a403, kind: "untrusted-origin", headers: { origin: ORIGIN_EVIL } }),
+      ),
+      send(writes[0]?.[0] as string, "not json", a400),
+      send(writes[0]?.[0] as string, [1, 2], a400),
+    ])
+  })
+
+  it("the fixtures the fake starts from are what a fresh seed makes in hq, value for value (ids named by appearance, times aside)", async () => {
+    const fresh = await createHqHarness({ founderEmails: ["founder@example.com"], now: clock })
+    try {
+      const founder = await fresh.signUp("founder@example.com")
+      const f = harnessFetch(fresh.app, founder.cookie)
+      await seedIntent({ baseUrl: BASE, cookie: founder.cookie, fetch: f })
+      const read = async (path: string) => (await f(`${BASE}${path}`)).json()
+      const goals = (await read("/v1/goals")) as { goals: unknown[] }
+      // every real goal parses with the client's schema (the comparison with the fixtures follows)
+      for (const g of goals.goals) goalViewSchema.parse(g)
+      expect(normalized(goals)).toEqual(normalized({ goals: goalsFixture() }))
+      for (const spec of specsFixture()) {
+        expect(normalized(await read(`/v1/specs/${spec.slug}`)), spec.slug).toEqual(
+          normalized(spec),
+        )
+        expect(specDetailSchema.parse(spec)).toEqual(spec)
+      }
+      const designs = designsFixture()
+      const list = (await read("/v1/designs")) as { designs: unknown[] }
+      expect(normalized(list)).toEqual(
+        normalized({
+          designs: designs
+            .map((d) => designSummarySchema.parse(d))
+            .map((d) => ({
+              id: d.id,
+              slug: d.slug,
+              name: d.name,
+              path: d.path,
+              status: d.status,
+              openComments: d.openComments,
+              newestVersion: d.newestVersion,
+            })),
+        }),
+      )
+      const files = designFilesFixture()
+      for (const design of designs) {
+        expect(normalized(await read(`/v1/designs/${design.slug}`)), design.slug).toEqual(
+          normalized(design),
+        )
+        expect(designDetailSchema.parse(design)).toEqual(design)
+        for (const version of design.versions) {
+          const real = (await read(`/v1/designs/${design.slug}/versions/${version.number}`)) as {
+            content: string | null
+          }
+          expect(real.content, `${design.slug} v${version.number}`).toBe(
+            files[design.id]?.[version.number],
+          )
+          expect(designVersionDetailSchema.parse(real)).toBeTruthy()
+        }
+      }
+      // the fake's default state is these fixtures, and its status counts are theirs
+      const status = (await read("/v1/factory/status")) as FakeHqState["factoryStatus"]
+      const fake = createFakeHq()
+      const fakeStatus = (await (
+        await fake.fetch(`${BASE}/v1/factory/status`)
+      ).json()) as typeof status
+      expect(fakeStatus.intent).toEqual(status.intent)
+      expect(fakeStatus.designs).toEqual(status.designs)
+    } finally {
+      await fresh.close()
+    }
+  })
+
+  it("designDetailSchema requires extension (html, svg or md) and the fixture and the fake carry it", async () => {
+    for (const design of designsFixture()) {
+      expect(["html", "svg", "md"]).toContain(design.extension)
+      expect(designDetailSchema.safeParse(design).success).toBe(true)
+      const { extension: _gone, ...without } = design
+      expect(designDetailSchema.safeParse(without).success).toBe(false)
+      expect(designDetailSchema.safeParse({ ...design, extension: "txt" }).success).toBe(false)
+      expect(designDetailSchema.safeParse({ ...design, extension: "HTML" }).success).toBe(false)
+    }
+    const fake = createFakeHq()
+    for (const [slug, extension] of [
+      ["onboarding-checklist", "svg"],
+      ["onboarding-notes", "html"],
+    ] as const) {
+      const body = (await (await fake.fetch(`${BASE}/v1/designs/${slug}`)).json()) as {
+        extension: string
+      }
+      expect(body.extension).toBe(extension)
+    }
+    // the real hq holds the same fields
+    const real = designStrict.parse(await readJson("/v1/designs/onboarding-notes"))
+    expect(real.extension).toBe("html")
+  })
+
+  it("the fake refuses a state hq would never hold: a design with a key hq never sends, an unknown comment state, an extension it has no file for", async () => {
+    const good = designsFixture()
+    const bad: Partial<FakeHqState>[] = [
+      { designs: [{ ...good[0], extra: 1 } as never] },
+      { designs: [{ ...good[0], extension: "txt" } as never] },
+      {
+        designs: [{ ...good[0], comments: [{ ...good[0]?.comments[0], state: "stuck" }] } as never],
+      },
+      { designs: [{ ...good[0], counts: { open: 9, resolved: 0 } } as never] },
+      {
+        goals: [
+          { ...goalsFixture()[0], metric: { ...goalsFixture()[0]?.metric, extra: 1 } } as never,
+        ],
+      },
+      { goals: [{ ...goalsFixture()[0], progressPct: 101 } as never] },
+      { specs: [{ ...specsFixture()[0], extra: 1 } as never] },
+      { specs: [{ ...specsFixture()[0], readable: false } as never] },
+    ]
+    for (const initial of bad) {
+      const fake = createFakeHq()
+      Object.assign(fake.state, initial)
+      await expect(
+        fake.fetch(`${BASE}/v1/goals`).then(() => fake.fetch(`${BASE}/v1/designs`)),
+        JSON.stringify(Object.keys(initial)),
+      ).rejects.toThrow()
+    }
+    fakeViolations.length = 0
   })
 })

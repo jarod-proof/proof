@@ -12,6 +12,13 @@ import {
 } from "../../../src/policy/constants"
 
 import {
+  commentState,
+  designDetail,
+  designSummary,
+  designVersionDetail,
+} from "../../../src/operations/design-schemas"
+import { goalView, specDetail, stepItemView } from "../../../src/operations/intent-schemas"
+import {
   attemptView,
   contractItemView,
   digestPipeline,
@@ -40,7 +47,7 @@ export const sessionReplySchema = z
 
 export const statusSchema = z.object({ ok: z.literal(true), version: z.string() })
 
-export const ENTRY_KINDS = ["fact", "voice", "decision", "playbook", "customer"] as const
+export const ENTRY_KINDS = ["fact", "voice", "decision", "playbook", "customer", "spec"] as const
 export type EntryKind = (typeof ENTRY_KINDS)[number]
 export const PROPOSAL_STATUSES = ["pending", "approved", "rejected"] as const
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number]
@@ -110,8 +117,77 @@ export const factoryStatusSchema = z.object({
     .optional(),
   // The kill switch, always sent (hq's own read of it, so it needs no readable policy).
   autonomy: z.object({ paused: z.boolean() }),
+  // Intent (Phase 6): the active goals, the specs that wait for their items, and how a refinement
+  // request is picked up. Optional so an hq older than Phase 6, which sends no `intent`, parses.
+  intent: z
+    .object({
+      activeGoals: z.number().int(),
+      specsAwaitingItems: z.number().int(),
+      pickup: z.enum(["dispatch", "ask"]),
+    })
+    .optional(),
+  // Designs (Phase 6): how many wait for a founder (in review, not merged without acceptance).
+  // Optional so an hq older than Phase 6 parses.
+  designs: z.object({ waitingForYou: z.number().int() }).optional(),
 })
 export type FactoryStatus = z.infer<typeof factoryStatusSchema>
+
+// ---- intent and designs (Phase 6) ---------------------------------------------------------------
+// hq's own output schemas (pure zod: operations/intent-schemas.ts and design-schemas.ts hold no
+// database), parsed as the client reads them: a key hq adds is ignored, a state or an extension it
+// adds is a `server` error. The strict twins in test/fake-intent.ts and test/fake-designs.ts, and
+// the contract test, hold them to the real replies key for key. Every text field is data from a
+// founder, an agent or someone outside hq: a screen renders it as text, never as markup.
+export const goalViewSchema = goalView
+export type GoalView = z.infer<typeof goalViewSchema>
+export const goalsReplySchema = z.object({ goals: z.array(goalViewSchema) })
+
+export const specDetailSchema = specDetail
+export type SpecDetail = z.infer<typeof specDetailSchema>
+
+export const designSummarySchema = designSummary
+export type DesignSummary = z.infer<typeof designSummarySchema>
+export const designsReplySchema = z.object({ designs: z.array(designSummarySchema) })
+
+export const designDetailSchema = designDetail
+export type DesignDetail = z.infer<typeof designDetailSchema>
+export type DesignVersion = DesignDetail["versions"][number]
+export type CommentView = DesignDetail["comments"][number]
+export type CommentState = z.infer<typeof commentState>
+
+export const designVersionDetailSchema = designVersionDetail
+export type DesignVersionDetail = z.infer<typeof designVersionDetailSchema>
+
+export const createdGoalSchema = z.object({ goalId: z.string() })
+export const goalValueReplySchema = z.object({ current: z.number(), at: iso })
+export const createdSpecSchema = z.object({
+  specId: z.string(),
+  slug: z.string(),
+  version: z.literal(1),
+})
+export const refinementRequestedSchema = z.object({
+  refinementId: z.string(),
+  status: z.literal("requested"),
+  baseVersion: z.number().int(),
+})
+export const itemsFromSpecSchema = z.object({
+  created: z.array(stepItemView),
+  existing: z.array(stepItemView),
+})
+export type ItemsFromSpec = z.infer<typeof itemsFromSpecSchema>
+export const createdDesignSchema = z.object({ designId: z.string() })
+export const commentedReplySchema = z.object({
+  commentId: z.string().nullable(),
+  number: z.number().int().nullable(),
+  replyId: z.string().nullable(),
+})
+export const resolvedReplySchema = z.object({ state: commentState })
+export const acceptedReplySchema = z.object({
+  status: z.literal("accepted"),
+  versionNumber: z.number().int(),
+  headSha: z.string(),
+  pullRequestUrl: z.string(),
+})
 
 export const digestSchema = z.object({
   since: iso,

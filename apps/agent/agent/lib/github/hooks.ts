@@ -12,7 +12,11 @@ import {
   DEPS_BRANCH_PREFIX,
   FACTORY_BRANCH_PREFIX,
   FACTORY_LABEL,
+  FACTORY_REPO,
 } from "../constants.js"
+import { appBotLogin } from "../design/github.js"
+import { designRecord, readDesignPrFacts, type DesignPrFacts } from "../design/pr.js"
+import { isDesignRef } from "../design/ref.js"
 import { log } from "../log.js"
 import { agentsMayStart } from "../policy/gate.js"
 import { stampAutonomous, stampIssueIntake, stampSummary, stampTrusted } from "../trust.js"
@@ -198,12 +202,20 @@ const mayDispatch = async (what: string): Promise<boolean> => {
  * never throws. A dispatch is then held to hq's policy (`mayDispatch`): paused, over the day's
  * count, or hq that cannot be asked returns null and starts nothing.
  *
+ * A suite on a design branch (`<prefix>design-<slug>-v<N>`) is none of that: a design is judged by
+ * a founder, so a red check there starts no CI-fix session, records no Phase 4 check and asks hq
+ * nothing. That is decided first, by the branch name alone, before the dispatch and hq's policy.
+ *
  * @returns The run to start, or null to acknowledge the event without one.
  */
 export const onCheckSuite = async (
   ctx: GitHubInboundContext,
   suite: GitHubCheckSuiteEvent,
 ): Promise<GitHubInboundResult> => {
+  const suiteBranch = suiteHeadBranch(suite)
+  if (suiteBranch !== null && isDesignRef(suiteBranch, FACTORY_BRANCH_PREFIX)) {
+    return null
+  }
   const result = checkSuiteDispatch(ctx, suite)
   await recordSafely("check_suite", async () => {
     const hq = hookHq()
@@ -221,16 +233,22 @@ export const onCheckSuite = async (
   return result !== null && !(await mayDispatch("CI fix run")) ? null : result
 }
 
+/** The branch a check suite ran on, read as GitHub sends it (top level or under `check_suite`). */
+const suiteHeadBranch = (suite: GitHubCheckSuiteEvent): string | null => {
+  const raw = suite.raw as {
+    head_branch?: unknown
+    check_suite?: { head_branch?: unknown } | null
+  } | null
+  const headBranch = raw?.head_branch ?? raw?.check_suite?.head_branch
+  return typeof headBranch === "string" ? headBranch : null
+}
+
 const checkSuiteDispatch = (
   ctx: GitHubInboundContext,
   suite: GitHubCheckSuiteEvent,
 ): GitHubInboundResult => {
-  const raw = suite.raw as {
-    head_branch?: unknown
-    check_suite?: { head_branch?: unknown }
-  }
-  const headBranch = raw.head_branch ?? raw.check_suite?.head_branch
-  const [pullNumber] = suite.pullRequests
+  const headBranch = suiteHeadBranch(suite)
+  const [pullNumber] = Array.isArray(suite.pullRequests) ? suite.pullRequests : []
   if (
     suite.action !== "completed" ||
     suite.conclusion !== "failure" ||
@@ -335,12 +353,24 @@ export const onIssue = async (
  * summary-only run starts no attempt and can build nothing (`stationPolicy` denies it the
  * stations), and reads stay open.
  *
+ * A head ref that is a design branch (`isDesignRef`) belongs to the design path alone, and this is
+ * the one place a hook's result is decided by something other than the dispatch rule: the hook
+ * returns null for it (no summary run, no Phase 4 `record_pull_request`), by the ref alone, never
+ * by whether hq answered. The pull request is recorded as a design pull request (any action) only
+ * when it is the App's own or a founder collaborator's, from this repository (`ownDesignPr`); a
+ * fork's, a stranger's or another bot's with the same ref name is recorded by neither recorder.
+ *
  * @returns The run to start, or null to acknowledge the event without one.
  */
 export const onPullRequest = async (
   ctx: GitHubInboundContext,
   pullRequest: GitHubPullRequestEvent,
 ): Promise<GitHubInboundResult> => {
+  const design = readDesignPrFacts(ctx, pullRequest)
+  if (design !== null && isDesignRef(design.headRef, FACTORY_BRANCH_PREFIX)) {
+    await recordDesignPullRequest(design)
+    return null
+  }
   const result: GitHubInboundResult =
     pullRequest.action === "opened" &&
     ctx.sender.type !== "Bot" &&
@@ -360,6 +390,30 @@ export const onPullRequest = async (
     return record === null ? null : hq.recordPullRequest(record)
   })
   return result
+}
+
+/**
+ * Records a design branch's pull request event in hq, when it is the factory's own. Never throws.
+ *
+ * @remarks
+ * The App's login is asked of GitHub only for a bot author (a person needs no login to match),
+ * and a failure is no match for a bot (an empty login matches nobody), never a fall back to the
+ * persona name. Nothing here starts a session, dispatches or merges.
+ */
+async function recordDesignPullRequest(facts: DesignPrFacts): Promise<void> {
+  await recordSafely("design pull request", async () => {
+    const hq = hookHq()
+    if (hq === null) {
+      return null
+    }
+    const botLogin = facts.authorType === "Bot" ? await appBotLogin().catch(() => "") : ""
+    const record = designRecord(facts, {
+      repo: FACTORY_REPO,
+      prefix: FACTORY_BRANCH_PREFIX,
+      botLogin,
+    })
+    return record === null ? null : hq.recordDesignPullRequest(record)
+  })
 }
 
 /**

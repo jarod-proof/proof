@@ -1,13 +1,15 @@
-import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query"
+import { useInfiniteQuery, useMutation, useQueries, useQuery } from "@tanstack/react-query"
 import { useRef, useState } from "react"
 
 import { HqError } from "../api/errors"
 import { hqKeys } from "../api/query-keys"
-import type { NeedsYou, Proposal, WorkBoard } from "../api/schemas"
+import type { DesignDetail, NeedsYou, Proposal, WorkBoard } from "../api/schemas"
+import { DesignReviewSection } from "../components/design-review-section"
 import { ProposalCard } from "../components/proposal-card"
 import { errorMessage } from "../components/states"
 import { needKey, type NeedsYouActions } from "../components/needs-you-card"
 import { WorkNeedsSection } from "../components/work-needs-section"
+import { waitsForFounder } from "../lib/design-waiting"
 import { useHq } from "../lib/use-hq"
 import { useOneWrite } from "../lib/use-one-write"
 import { ApprovalsPage, type Load, type Notice } from "../pages/approvals-page"
@@ -173,10 +175,36 @@ function usePipeline() {
   return { load, actions, notice }
 }
 
+/**
+ * The designs that wait for the founder: the list, then each design's detail by id (a slug can name
+ * two designs in two repos), because a version's pull request and the threads decide it. Read only.
+ * A failed read of the list or of any one design is the section's own error; the designs that did
+ * read are not shown half-way.
+ */
+function useDesignReviews(): Load<DesignDetail[]> {
+  const { client } = useHq()
+  const list = useQuery({ queryKey: hqKeys.designs(), queryFn: () => client.listDesigns() })
+  const inReview = (list.data?.designs ?? []).filter((d) => d.status.state === "in_review")
+  const details = useQueries({
+    queries: inReview.map((d) => ({
+      queryKey: hqKeys.design(d.id),
+      queryFn: () => client.getDesign(d.id),
+    })),
+  })
+  const failed = list.isError ? list : details.find((d) => d.isError)
+  if (failed) return failure(failed)
+  if (list.isPending || details.some((d) => d.isPending)) return { status: "loading" }
+  return {
+    status: "ready",
+    items: details.flatMap((d) => (d.data && waitsForFounder(d.data) ? [d.data] : [])),
+  }
+}
+
 /** The Approvals screen: the pending proposals, the pipeline's needs, and the last decided ones. */
 export function Approvals() {
   const { client } = useHq()
   const pipeline = usePipeline()
+  const designReviews = useDesignReviews()
   const [notices, setNotices] = useState<Record<string, Notice>>({})
   const dropNotice = (id: string) =>
     setNotices((current) => {
@@ -238,11 +266,14 @@ export function Approvals() {
       loadingMore={pending.isFetchingNextPage}
       onLoadMore={() => void pending.fetchNextPage()}
       extraSections={
-        <WorkNeedsSection
-          load={pipeline.load}
-          actions={pipeline.actions}
-          notice={pipeline.notice}
-        />
+        <>
+          <WorkNeedsSection
+            load={pipeline.load}
+            actions={pipeline.actions}
+            notice={pipeline.notice}
+          />
+          <DesignReviewSection load={designReviews} />
+        </>
       }
     />
   )

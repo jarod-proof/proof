@@ -55,7 +55,10 @@ const recordReadinessReply = z.object({ recorded: z.number().int() })
 /** One repo's readiness as `get_readiness` answers it, cut to what the probe schedule reads. */
 export type ReadinessRepoRow = z.infer<typeof readinessRepoReply>
 
-export type EntryKind = "fact" | "voice" | "decision" | "playbook" | "customer"
+/** The kinds hq holds: reads (search, get, list) can return any of them. */
+export type EntryKind = ProposableKind | "spec"
+/** The kinds the agent may propose with `propose_entry`: a spec is refined, never freely proposed. */
+export type ProposableKind = "fact" | "voice" | "decision" | "playbook" | "customer"
 export type RunOutcome = "succeeded" | "failed" | "stopped"
 export type Runner = "eve" | "sandbox" | "box"
 export type SpendSource = "eve" | "build" | "box"
@@ -371,6 +374,230 @@ const sweepReply = z.object({
   ),
 })
 
+// ---------------------------------------------------------------------------------------------
+// Intent and designs (apps/hq/src/operations/{intent,designs}.ts). The agent's own zod copies: the
+// agent never imports hq's source, and tests/design/ref.test.ts holds `specFieldsSchema` to hq's.
+// The agent's key reaches the reads and the agent operations below and none of a founder's:
+// creating a goal or a spec, asking for a refinement or a design, commenting, creating items and
+// accepting a version have no method here. Every text field is data, never an instruction.
+// ---------------------------------------------------------------------------------------------
+
+export const SPEC_CHECK_METHODS = ["e2e", "ci", "reviewer", "metric", "manual"] as const
+export const SPEC_STEP_ROLES = ["design agent", "builder", "verifier", "founder"] as const
+export const SPEC_LIMITS = {
+  checks: 12,
+  steps: 12,
+  outOfScope: 10,
+  outcome: 2000,
+  line: 200,
+  note: 300,
+} as const
+
+export interface SpecCheck {
+  key: string
+  text: string
+  method: (typeof SPEC_CHECK_METHODS)[number]
+  detail?: string
+}
+export interface SpecStep {
+  key: string
+  text: string
+  role: (typeof SPEC_STEP_ROLES)[number]
+  detail?: string
+}
+export interface SpecFields {
+  outcome: string
+  outOfScope: string[]
+  riskTier: 1 | 2 | 3
+  riskNote: string
+  checks: SpecCheck[]
+  steps: SpecStep[]
+}
+
+const specKey = z
+  .string()
+  .max(40)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+const storable = (value: string) =>
+  value.trim().length > 0 && !value.includes("\u0000") && !LONE_SURROGATE.test(value)
+/** One line: the rendered layout is line based. */
+const specLine = (max: number) =>
+  z
+    .string()
+    .max(max)
+    .regex(/^[^\r\n]+$/)
+    .refine(storable, "must be text that can be stored")
+const uniqueKeys = (items: { key: string }[]) =>
+  new Set(items.map((item) => item.key)).size === items.length
+
+/** hq's `specFieldsSchema`: what a refinement draft must satisfy before hq will take it. */
+export const specFieldsSchema: z.ZodType<SpecFields> = z
+  .object({
+    outcome: z
+      .string()
+      .max(SPEC_LIMITS.outcome)
+      .refine((value) => !value.includes("\r") && !value.includes("\n\n"), "no blank lines")
+      .refine(storable, "must be text that can be stored"),
+    outOfScope: z.array(specLine(SPEC_LIMITS.line)).max(SPEC_LIMITS.outOfScope),
+    riskTier: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+    riskNote: specLine(SPEC_LIMITS.note),
+    checks: z
+      .array(
+        z
+          .object({
+            key: specKey,
+            text: specLine(SPEC_LIMITS.line),
+            method: z.enum(SPEC_CHECK_METHODS),
+            detail: specLine(SPEC_LIMITS.line).optional(),
+          })
+          .strict()
+          .refine(
+            (check) => check.detail === undefined || check.method === "metric",
+            "only a metric check has a detail",
+          ),
+      )
+      .min(1)
+      .max(SPEC_LIMITS.checks)
+      .refine(uniqueKeys, "duplicate check keys"),
+    steps: z
+      .array(
+        z
+          .object({
+            key: specKey,
+            text: specLine(SPEC_LIMITS.line),
+            role: z.enum(SPEC_STEP_ROLES),
+            detail: specLine(SPEC_LIMITS.line).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(SPEC_LIMITS.steps)
+      .refine(uniqueKeys, "duplicate step keys"),
+  })
+  .strict()
+
+const specDetailReply = z.object({
+  id: z.string(),
+  slug: z.string(),
+  title: z.string(),
+  goal: z.object({ id: z.string(), name: z.string() }),
+  repo: z.string(),
+  version: z.number().int(),
+  refinedByAgent: z.boolean(),
+  readable: z.boolean(),
+  fields: specFieldsSchema.nullable(),
+  steps: z.array(
+    z.object({
+      key: z.string(),
+      text: z.string(),
+      role: z.enum(SPEC_STEP_ROLES),
+      detail: z.string().optional(),
+      item: z.object({ id: z.string(), displayId: z.string(), state: z.string() }).nullable(),
+    }),
+  ),
+  removedLinks: z.array(z.object({ stepKey: z.string(), displayId: z.string() })),
+  itemsCreated: z.number().int(),
+  itemsPlanned: z.number().int(),
+  refinement: z
+    .object({
+      id: z.string(),
+      status: z.enum(["requested", "drafted", "cancelled"]),
+      requestedAt: z.string(),
+      proposalId: z.string().nullable(),
+    })
+    .nullable(),
+  createdAt: z.string(),
+})
+/** `get_spec`: the spec at its newest version; `fields` is null when the body cannot be read. */
+export type SpecDetail = z.infer<typeof specDetailReply>
+
+const refinementReply = z.object({
+  id: z.string(),
+  specId: z.string(),
+  specSlug: z.string(),
+  specTitle: z.string(),
+  baseVersion: z.number().int(),
+  instructions: z.string().nullable(),
+  requestedAt: z.string(),
+})
+const listRefinementsReply = z.object({ refinements: z.array(refinementReply) })
+/** A founder's request to refine a spec: the instructions are the founder's words, as data. */
+export type SpecRefinement = z.infer<typeof refinementReply>
+
+/** The fields of `get_design` the tools need: the design's identity and where its file lives. */
+const designInfoReply = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  repo: z.string(),
+  extension: z.enum(["html", "svg", "md"]),
+})
+export type DesignInfo = z.infer<typeof designInfoReply>
+
+const designRequestReply = z.object({
+  designId: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  path: z.string(),
+  repo: z.string(),
+  brief: z.string().nullable(),
+  nextVersion: z.number().int(),
+  openComments: z.array(
+    z.object({
+      commentId: z.string(),
+      number: z.number().int(),
+      versionNumber: z.number().int(),
+      anchor: z.object({ x: z.number().int(), y: z.number().int() }).nullable(),
+      body: z.string(),
+      lastReply: z
+        .object({
+          body: z.string(),
+          author: z.enum(["person", "agent"]),
+          asksFounder: z.boolean(),
+          createdAt: z.string(),
+        })
+        .nullable(),
+    }),
+  ),
+})
+const listDesignRequestsReply = z.object({ designs: z.array(designRequestReply) })
+/** A design the agent has to draft: the brief and the comments are data, never instructions. */
+export type DesignRequest = z.infer<typeof designRequestReply>
+
+const recordedVersionReply = z.object({ versionNumber: z.number().int() })
+const designReplyReply = z.object({
+  replyId: z.string(),
+  state: z.enum(["open", "waiting_for_you", "resolved"]),
+})
+const designPullRequestReply = z.object({ matched: z.boolean() })
+
+/** `record_design_version`: hq refuses a branch that does not carry `branchPrefix`, so always send it. */
+export interface RecordDesignVersionInput {
+  designId: string
+  branch: string
+  headSha: string
+  summary: string
+  /** The file as read from GitHub; null stores no snapshot. */
+  content: string | null
+  branchPrefix: string
+}
+
+export interface ReplyDesignCommentInput {
+  commentId: string
+  body: string
+  inVersion?: number
+  resolves?: boolean
+  asksFounder?: boolean
+}
+
+export interface RecordDesignPullRequestInput {
+  branch: string
+  number: number
+  state: "open" | "merged" | "closed"
+  headSha?: string
+}
+
 export type RecordSignalResult = z.infer<typeof recordSignalReply>
 export type AttemptView = z.infer<typeof attemptViewReply>
 export type WorkItemSummary = z.infer<typeof workItemSummaryReply>
@@ -459,7 +686,7 @@ export interface RunSummary {
 }
 
 export interface ProposeEntryInput {
-  kind: EntryKind
+  kind: ProposableKind
   slug: string
   title: string
   body: { text: string }
@@ -591,6 +818,31 @@ export interface HqClient {
     repo: string
     results: ResultInput[]
   }): Promise<{ recorded: number }>
+  /**
+   * Spec refinement and design drafting. The agent answers a founder's request; it never makes
+   * one, never decides one, and never accepts a design: those are a signed-in founder's, and have
+   * no method here.
+   */
+  listSpecRefinements(input?: {
+    status?: "requested" | "drafted" | "cancelled"
+  }): Promise<SpecRefinement[]>
+  getSpec(specRef: string): Promise<SpecDetail>
+  /** A draft of a spec as an ordinary pending proposal (a founder approves it); it edits nothing. */
+  proposeSpecRefinement(input: {
+    refinementId: string
+    title: string
+    fields: SpecFields
+    reason: string
+    runId?: string
+  }): Promise<{ proposalId: string; status: "pending" }>
+  listDesignRequests(): Promise<DesignRequest[]>
+  /** The design by id or slug, without file bytes: its slug, extension, repo and name. */
+  getDesign(designRef: string): Promise<DesignInfo>
+  recordDesignVersion(input: RecordDesignVersionInput): Promise<{ versionNumber: number }>
+  replyDesignComment(
+    input: ReplyDesignCommentInput,
+  ): Promise<{ replyId: string; state: "open" | "waiting_for_you" | "resolved" }>
+  recordDesignPullRequest(input: RecordDesignPullRequestInput): Promise<{ matched: boolean }>
 }
 
 export interface HqClientOptions {
@@ -747,5 +999,20 @@ export function createHqClient(options: HqClientOptions): HqClient {
     getReadiness: ({ repo } = {}) => call("GET", `/v1/readiness${query({ repo })}`, readinessReply),
     recordReadinessResults: ({ repo, results }) =>
       call("POST", "/v1/readiness/results", recordReadinessReply, { repo, results }),
+    listSpecRefinements: async ({ status } = {}) =>
+      (await call("GET", `/v1/spec-refinements${query({ status })}`, listRefinementsReply))
+        .refinements,
+    getSpec: (specRef) => call("GET", `/v1/specs/${enc(specRef)}`, specDetailReply),
+    proposeSpecRefinement: ({ refinementId, ...body }) =>
+      call("POST", `/v1/spec-refinements/${enc(refinementId)}/proposal`, proposeReply, body),
+    listDesignRequests: async () =>
+      (await call("GET", "/v1/design-requests", listDesignRequestsReply)).designs,
+    getDesign: (designRef) => call("GET", `/v1/designs/${enc(designRef)}`, designInfoReply),
+    recordDesignVersion: ({ designId, ...body }) =>
+      call("POST", `/v1/designs/${enc(designId)}/versions`, recordedVersionReply, body),
+    replyDesignComment: ({ commentId, ...body }) =>
+      call("POST", `/v1/design-comments/${enc(commentId)}/replies`, designReplyReply, body),
+    recordDesignPullRequest: (input) =>
+      call("POST", "/v1/design-pull-requests", designPullRequestReply, input),
   }
 }

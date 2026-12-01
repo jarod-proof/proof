@@ -15,9 +15,13 @@ import {
   runs,
   workItems,
 } from "../db/schema"
+import { PICKUP_MODE } from "../intent/constants"
 import { WORK_STAGES } from "../work/machine"
+import { designWaitingCount } from "./designs"
+import { activeGoalCount } from "./goals"
 import { readPause } from "./pause"
 import { type Allowance, readAllowance } from "./spend"
+import { specsAwaitingItems } from "./specs"
 import { workTablesExist } from "./work-available"
 import { workBoard } from "./work-board"
 
@@ -37,6 +41,16 @@ export interface FactoryStatusRow {
   work: WorkCounts | null
   /** The kill switch: `paused` is the one `readPause` reads (and `get_autonomy_policy.pause` too). */
   autonomy: { paused: boolean }
+  /** Intent: the active goals, the specs with a step no item was made for, and who picks refinements up. */
+  intent: { activeGoals: number; specsAwaitingItems: number; pickup: "dispatch" | "ask" }
+  /**
+   * Designs with a version in review that a founder can act on (the approvals badge adds it).
+   * Excludes a design whose newest version was merged without acceptance (never accepted,
+   * or its acceptance voided by a merge at another head), unless a thread waits
+   * for a founder. Accepted limit: an in-review design with no pull request, a closed one or a
+   * moved version still counts.
+   */
+  designs: { waitingForYou: number }
 }
 
 /**
@@ -87,5 +101,11 @@ export async function factoryStatus(db: Database, now: Date): Promise<FactorySta
     allowance: await readAllowance(db, now),
     work: await workCounts(db, now),
     autonomy: { paused: (await readPause(db)).paused },
+    intent: {
+      activeGoals: await activeGoalCount(db),
+      specsAwaitingItems: await specsAwaitingItems(db),
+      pickup: PICKUP_MODE,
+    },
+    designs: { waitingForYou: await designWaitingCount(db, now) },
   }
 }

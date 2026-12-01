@@ -243,6 +243,13 @@ describe("every approval tool answers to a listed founder only", async () => {
         "tools/triage_work_item",
         "tools/request_bigger_model",
         "memory/hq propose_entry",
+        // The six work tools of the same slot: each asks nobody, and each answers to a founder.
+        "memory/hq list_spec_refinements",
+        "memory/hq get_spec",
+        "memory/hq propose_spec_refinement",
+        "memory/hq list_design_requests",
+        "memory/hq reply_design_comment",
+        "memory/hq record_design_draft",
       ]),
     )
   })

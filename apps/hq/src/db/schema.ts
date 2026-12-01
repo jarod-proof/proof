@@ -4,11 +4,13 @@ import {
   boolean,
   check,
   date,
+  doublePrecision,
   index,
   integer,
   jsonb,
   numeric,
   pgSchema,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -42,6 +44,17 @@ import {
 import { JOURNEY_ID_PATTERN } from "../policy/constants"
 import type { PolicyConfig, ProbeStatus, ReadinessCheckId } from "../policy/types"
 
+// Phase 6: the design and intent vocabularies. The schema imports them, never the reverse.
+import {
+  DESIGN_AUTHOR_TYPES,
+  DESIGN_COMMENT_STATUSES,
+  DESIGN_CONTENT_MAX_BYTES,
+  DESIGN_EXTENSIONS,
+  DESIGN_PR_STATES,
+  DESIGN_SLUG_PATTERN,
+} from "../design/constants"
+import { GOAL_STATES, METRIC_SOURCES, REFINEMENT_STATUSES } from "../intent/constants"
+
 /**
  * hq's own tables live in the `hq` Postgres schema, beside starter's auth tables in `public`
  * (both sets sit in the hq database, HQ_DATABASE_URL). Task 5 adds the brain's entries and
@@ -50,7 +63,7 @@ import type { PolicyConfig, ProbeStatus, ReadinessCheckId } from "../policy/type
 export const hq = pgSchema("hq")
 
 /** The kinds of entry the brain holds. A slug is unique within its kind. */
-export const ENTRY_KINDS = ["fact", "voice", "decision", "playbook", "customer"] as const
+export const ENTRY_KINDS = ["fact", "voice", "decision", "playbook", "customer", "spec"] as const
 export type EntryKind = (typeof ENTRY_KINDS)[number]
 
 /** Who wrote a version or made a proposal: a signed-in person, or an agent (a key, an AI client). */
@@ -710,4 +723,249 @@ export const readinessSetups = hq.table(
       sql`${t.journeyId} IS NULL OR ${t.journeyId} ~ ${sql.raw(`'${JOURNEY_ID_PATTERN.source}'`)}`,
     ),
   ],
+)
+
+/**
+ * A founder's goal: one metric, its baseline and target. `current` is not stored here: it is the
+ * newest `goal_values` row for a `founder` source, or computed from the linked items for
+ * `items_done` (stored as baseline 0, target 100, unit "%"). Baseline and target differ, or there
+ * is no progress to compute.
+ */
+export const goals = hq.table(
+  "goals",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    metricLabel: text("metric_label").notNull(),
+    unit: text("unit").notNull(),
+    baseline: doublePrecision("baseline").notNull(),
+    target: doublePrecision("target").notNull(),
+    source: text("source", { enum: METRIC_SOURCES }).notNull(),
+    state: text("state", { enum: GOAL_STATES }).notNull(),
+    createdBy: text("created_by").notNull(),
+    createdAt: at("created_at").notNull(),
+    updatedAt: at("updated_at").notNull(),
+  },
+  (t) => [
+    index("goals_state_idx").on(t.state),
+    check("goals_baseline_ne_target", sql`${t.baseline} <> ${t.target}`),
+  ],
+)
+
+/**
+ * A number the founder entered for a goal. Insert-only by convention (no trigger): the newest by
+ * `(at, id)` is the current value. NaN and infinity are refused: they would poison the progress.
+ */
+export const goalValues = hq.table(
+  "goal_values",
+  {
+    id: text("id").primaryKey(),
+    goalId: text("goal_id")
+      .notNull()
+      .references(() => goals.id),
+    value: doublePrecision("value").notNull(),
+    note: text("note"),
+    enteredBy: text("entered_by").notNull(),
+    at: at("at").notNull(),
+  },
+  (t) => [
+    index("goal_values_goal_at_idx").on(t.goalId, t.at),
+    check(
+      "goal_values_value_finite",
+      sql`${t.value} NOT IN ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)`,
+    ),
+  ],
+)
+
+/**
+ * A spec's identity: its goal, its repo and the entry (kind `spec`) that holds every version of its
+ * body. One spec per entry. The text is in the entry's versions, never copied here.
+ */
+export const specs = hq.table(
+  "specs",
+  {
+    id: text("id").primaryKey(),
+    goalId: text("goal_id")
+      .notNull()
+      .references(() => goals.id),
+    entryId: text("entry_id")
+      .notNull()
+      .references(() => entries.id),
+    repo: text("repo").notNull(),
+    createdBy: text("created_by").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [unique("specs_entry_id_unique").on(t.entryId), index("specs_goal_idx").on(t.goalId)],
+)
+
+/**
+ * The work item a spec step became. A step has one item (the primary key) and an item serves one
+ * step (unique `item_id`), so a retry or a double click cannot make a second.
+ */
+export const specItemLinks = hq.table(
+  "spec_item_links",
+  {
+    specId: text("spec_id")
+      .notNull()
+      .references(() => specs.id),
+    stepKey: text("step_key").notNull(),
+    itemId: text("item_id")
+      .notNull()
+      .references(() => workItems.id),
+    createdBy: text("created_by").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ name: "spec_item_links_pkey", columns: [t.specId, t.stepKey] }),
+    unique("spec_item_links_item_id_unique").on(t.itemId),
+    check("spec_item_links_step_key_slug", sql`${t.stepKey} ~ '^[a-z0-9]+(?:-[a-z0-9]+)*$'`),
+  ],
+)
+
+/**
+ * A founder's ask that an agent refine a spec. At most one is `requested` per spec (a partial
+ * unique index); drafted and cancelled ones stay as history. `proposalId` is the proposal the
+ * agent's draft became.
+ */
+export const specRefinements = hq.table(
+  "spec_refinements",
+  {
+    id: text("id").primaryKey(),
+    specId: text("spec_id")
+      .notNull()
+      .references(() => specs.id),
+    baseVersion: integer("base_version").notNull(),
+    instructions: text("instructions"),
+    status: text("status", { enum: REFINEMENT_STATUSES }).notNull(),
+    requestedBy: text("requested_by").notNull(),
+    requestedAt: at("requested_at").notNull(),
+    proposalId: text("proposal_id").references(() => proposals.id),
+    draftedAt: at("drafted_at"),
+  },
+  (t) => [
+    uniqueIndex("spec_refinements_one_requested_idx")
+      .on(t.specId)
+      .where(sql`${t.status} = 'requested'`),
+    check("spec_refinements_base_version_positive", sql`${t.baseVersion} >= 1`),
+  ],
+)
+
+/**
+ * A design: one file (`design/<slug>.<extension>`) a founder asked an agent to draft and review in
+ * versions. The extension belongs to the design, not to a version. Its status is derived from the
+ * facts in these tables (`designStatus`), never stored; `revisionRequestedAt` is the newest time a
+ * person asked for more work.
+ */
+export const designs = hq.table(
+  "designs",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    repo: text("repo").notNull(),
+    name: text("name").notNull(),
+    extension: text("extension", { enum: DESIGN_EXTENSIONS }).notNull(),
+    brief: text("brief"),
+    specId: text("spec_id").references(() => specs.id),
+    revisionRequestedAt: at("revision_requested_at"),
+    createdBy: text("created_by").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    unique("designs_repo_slug_unique").on(t.repo, t.slug),
+    check("designs_slug_format", sql`${t.slug} ~ ${sql.raw(`'${DESIGN_SLUG_PATTERN}'`)}`),
+  ],
+)
+
+/**
+ * One drafted version: the branch it lives on (unique, so a branch is one version) and the head the
+ * agent verified on GitHub. `prHeadSha` is the newest head a pull request event reported; when it
+ * differs from `headSha` the version has moved and cannot be accepted. `content` is the file as read
+ * from GitHub (null when absent or over the cap, at most 200 000 UTF-8 bytes); `sizeBytes` is the
+ * size in bytes of the stored snapshot, 0 when none is stored.
+ */
+export const designVersions = hq.table(
+  "design_versions",
+  {
+    id: text("id").primaryKey(),
+    designId: text("design_id")
+      .notNull()
+      .references(() => designs.id),
+    number: integer("number").notNull(),
+    branch: text("branch").notNull(),
+    headSha: text("head_sha").notNull(),
+    prHeadSha: text("pr_head_sha"),
+    summary: text("summary").notNull(),
+    content: text("content"),
+    sizeBytes: integer("size_bytes").notNull(),
+    prNumber: integer("pr_number"),
+    prState: text("pr_state", { enum: DESIGN_PR_STATES }),
+    mergedAt: at("merged_at"),
+    acceptedBy: text("accepted_by"),
+    acceptedAt: at("accepted_at"),
+    acceptedHeadSha: text("accepted_head_sha"),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    unique("design_versions_design_number_unique").on(t.designId, t.number),
+    unique("design_versions_branch_unique").on(t.branch),
+    check("design_versions_number_positive", sql`${t.number} >= 1`),
+    check("design_versions_size_bytes_nonneg", sql`${t.sizeBytes} >= 0`),
+    // The snapshot is capped in UTF-8 bytes (octet_length), not characters. `sizeBytes` is the
+    // size of the STORED snapshot, 0 when none is stored (`content` null).
+    check(
+      "design_versions_content_max_bytes",
+      sql`${t.content} IS NULL OR octet_length(${t.content}) <= ${sql.raw(String(DESIGN_CONTENT_MAX_BYTES))}`,
+    ),
+  ],
+)
+
+/**
+ * A comment on a design, numbered per design from 1. An anchor is a pin on the 0 to 100 grid: both
+ * coordinates or neither (written so a lone NULL cannot slip past the check as an unknown).
+ */
+export const designComments = hq.table(
+  "design_comments",
+  {
+    id: text("id").primaryKey(),
+    designId: text("design_id")
+      .notNull()
+      .references(() => designs.id),
+    number: integer("number").notNull(),
+    versionNumber: integer("version_number").notNull(),
+    anchorX: integer("anchor_x"),
+    anchorY: integer("anchor_y"),
+    body: text("body").notNull(),
+    authorType: text("author_type", { enum: DESIGN_AUTHOR_TYPES }).notNull(),
+    authorId: text("author_id").notNull(),
+    status: text("status", { enum: DESIGN_COMMENT_STATUSES }).notNull(),
+    resolvedInVersion: integer("resolved_in_version"),
+    resolvedAt: at("resolved_at"),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    unique("design_comments_design_number_unique").on(t.designId, t.number),
+    check("design_comments_number_positive", sql`${t.number} >= 1`),
+    check(
+      "design_comments_anchor_range",
+      sql`(${t.anchorX} IS NULL) = (${t.anchorY} IS NULL) AND (${t.anchorX} IS NULL OR (${t.anchorX} BETWEEN 0 AND 100 AND ${t.anchorY} BETWEEN 0 AND 100))`,
+    ),
+  ],
+)
+
+/** A reply in a comment's thread. The last one decides `commentState` (an agent asking the founder). */
+export const designReplies = hq.table(
+  "design_replies",
+  {
+    id: text("id").primaryKey(),
+    commentId: text("comment_id")
+      .notNull()
+      .references(() => designComments.id),
+    body: text("body").notNull(),
+    authorType: text("author_type", { enum: DESIGN_AUTHOR_TYPES }).notNull(),
+    authorId: text("author_id").notNull(),
+    inVersion: integer("in_version"),
+    asksFounder: boolean("asks_founder").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [index("design_replies_comment_idx").on(t.commentId)],
 )

@@ -12,12 +12,15 @@ import { useHq } from "../lib/use-hq"
 export const STATUS_POLL_MS = 30_000
 
 /**
- * What waits for a founder on Approvals: the pending proposals plus what the pipeline waits on
- * (`work.needsYou`). `work` is null before hq's work tables exist and absent from an older hq:
- * both count 0, so the badge is the proposals alone. Nothing before the first read.
+ * What waits for a founder on Approvals: the pending proposals, what the pipeline waits on
+ * (`work.needsYou`) and the designs that wait for them (`designs.waitingForYou`). `work` is null
+ * before hq's work tables exist and `work` and `designs` are absent from an older hq: each counts
+ * 0, so the badge is whatever hq does report. Nothing before the first read.
  */
 function approvalsBadge(status: FactoryStatus | undefined): number | undefined {
-  return status === undefined ? undefined : status.pendingProposals + (status.work?.needsYou ?? 0)
+  return status === undefined
+    ? undefined
+    : status.pendingProposals + (status.work?.needsYou ?? 0) + (status.designs?.waitingForYou ?? 0)
 }
 
 /**

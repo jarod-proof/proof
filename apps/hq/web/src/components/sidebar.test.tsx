@@ -28,7 +28,9 @@ describe("Sidebar", () => {
     expect([...links].map((a) => a.getAttribute("href"))).toEqual([
       "/app/digest",
       "/app/work",
+      "/app/intent",
       "/app/approvals",
+      "/app/designs",
       "/app/readiness",
       "/app/runner",
     ])

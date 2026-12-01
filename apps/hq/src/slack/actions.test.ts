@@ -8,7 +8,8 @@ import {
   TEST_SLACK_TEAM,
   type TestPerson,
 } from "../app.test.helpers"
-import { founders, spendGrantRequests, spendGrants } from "../db/schema"
+import { mismatchedBody, specBody } from "../data/spec-guard.test.helpers"
+import { entries, founders, proposals, spendGrantRequests, spendGrants } from "../db/schema"
 import { createSlackActionHandler, grantActionId, parseActionId, proposalActionId } from "./actions"
 import { slackSignature } from "./verify"
 
@@ -762,5 +763,65 @@ describe("the card action ids", () => {
     ]) {
       expect(parseActionId(id), id).toBeNull()
     }
+  })
+})
+
+describe("a spec proposal on a Slack card", () => {
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  let founder: TestPerson
+  const slackUser = "UFOUNDER"
+  beforeAll(async () => {
+    hq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    founder = await hq.signUp("founder@example.com")
+    await hq.addFounder(founder, slackUser)
+  })
+  afterAll(() => hq.close())
+
+  /** A pending spec proposal written straight into the table (propose_entry refuses the kind). */
+  async function seed(body: { text: string }) {
+    const id = crypto.randomUUID()
+    await hq.db.insert(proposals).values({
+      id,
+      entryId: null,
+      kind: "spec",
+      slug: `s-${id.slice(0, 8)}`,
+      baseVersion: null,
+      title: "A spec",
+      body,
+      reason: "refined",
+      status: "pending",
+      proposedByType: "agent",
+      proposedById: "key_1",
+      runId: null,
+      createdAt: new Date("2026-11-17T12:00:00Z"),
+    })
+    return id
+  }
+  const rowOf = async (id: string) =>
+    (await hq.db.select().from(proposals).where(eq(proposals.id, id)))[0]
+  const entryCount = async () => (await hq.db.select().from(entries)).length
+
+  it("an approve click on a spec proposal decides nothing and says to use the app; a reject click on it still rejects", async () => {
+    for (const body of [specBody(), mismatchedBody()]) {
+      const id = await seed(body)
+      const before = await entryCount()
+      const click = await hq.slackClick({
+        slackUserId: slackUser,
+        actionId: proposalActionId("approve", id, null),
+      })
+      expect(click.status).toBe(409)
+      expect(click.text).toBe("Approve a spec in the app, where the whole text is shown.")
+      const after = await rowOf(id)
+      expect(after?.status).toBe("pending")
+      expect(after?.decidedBy).toBeNull()
+      expect(await entryCount()).toBe(before)
+    }
+    const id = await seed(specBody())
+    const reject = await hq.slackClick({
+      slackUserId: slackUser,
+      actionId: proposalActionId("reject", id, null),
+    })
+    expect(reject.status).toBe(200)
+    expect((await rowOf(id))?.status).toBe("rejected")
   })
 })

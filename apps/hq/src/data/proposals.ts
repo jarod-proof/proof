@@ -19,6 +19,7 @@ import {
   latestVersionNumber,
   lockEntry,
 } from "./entries"
+import { guardSpecBody } from "./spec-guard"
 
 export interface ProposalRow {
   id: string
@@ -77,6 +78,7 @@ export async function createProposal(
     now: Date
   },
 ): Promise<ProposalRow> {
+  guardSpecBody(input.kind, input.body)
   const entry = await findEntry(db, input.kind, input.slug)
   let entryId: string | null = null
   let baseVersion: number | null = null
@@ -196,6 +198,8 @@ export function decideProposal(
       return { status: "rejected" }
     }
 
+    // A stored body is checked again here: whatever put it there, a spec is approved only whole.
+    guardSpecBody(stored.kind, stored.body)
     let entryId: string
     let version: number
     if (stored.entryId) {

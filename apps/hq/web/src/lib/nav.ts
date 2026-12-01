@@ -17,7 +17,15 @@ export type BadgeKey = "pendingProposals"
 export interface NavItem {
   key: NavKey
   label: string
-  to: "/digest" | "/work" | "/approvals" | "/readiness" | "/runner" | (string & {})
+  to:
+    | "/digest"
+    | "/work"
+    | "/intent"
+    | "/approvals"
+    | "/designs"
+    | "/readiness"
+    | "/runner"
+    | (string & {})
   icon: NavKey
   badgeKey?: BadgeKey
 }
@@ -26,6 +34,7 @@ export interface NavItem {
 export const NAV_ITEMS: readonly NavItem[] = [
   { key: "digest", label: "Digest", to: "/digest", icon: "digest" },
   { key: "board", label: "Work", to: "/work", icon: "board" },
+  { key: "intent", label: "Intent", to: "/intent", icon: "intent" },
   {
     key: "approvals",
     label: "Approvals",
@@ -33,6 +42,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     icon: "approvals",
     badgeKey: "pendingProposals",
   },
+  { key: "designs", label: "Designs", to: "/designs", icon: "designs" },
   { key: "readiness", label: "Readiness", to: "/readiness", icon: "readiness" },
   { key: "runner", label: "Runner & policy", to: "/runner", icon: "runner" },
 ]

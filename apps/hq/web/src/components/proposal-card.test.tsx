@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
 import { proposalFixture } from "../test/fixtures"
+import { ApprovalsPage } from "../pages/approvals-page"
 import { ProposalCard } from "./proposal-card"
 
 const HOSTILE_TITLE = '<img src=x onerror="window.__pwned = 1"> Pricing'
@@ -65,6 +66,60 @@ describe("ProposalCard", () => {
     expect(card.textContent).toContain("[click here](javascript:alert(1))")
     expect(card.textContent).toContain("**not bold**")
     expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined()
+  })
+
+  it("the Approvals page renders a spec proposal card with its whole text", () => {
+    // A 12-check, 12-step spec: well past every clamp and the 1200 character preview.
+    const lines = [
+      "Outcome: A new workspace sees a short checklist on first load.",
+      "",
+      "Acceptance checks:",
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `${i + 1}. Check number ${i + 1} of the spec, which a founder must read before deciding (e2e)`,
+      ),
+      "",
+      "Risk tier: Tier 2 · Core journeys. Core journey.",
+      "",
+      "Planned steps:",
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `${i + 1}. Step number ${i + 1} of the spec, which a founder must read before deciding (builder)`,
+      ),
+    ]
+    const text = lines.join("\n")
+    expect(text.length).toBeGreaterThan(1200)
+    const proposal = proposalFixture({
+      kind: "spec",
+      slug: "checklist",
+      title: "T".repeat(150),
+      reason: "R".repeat(300),
+      body: { text },
+    })
+    // Through the page, as the founder sees it: the page renders each pending proposal as a card.
+    const view = render(
+      <ApprovalsPage
+        pending={{ status: "ready", items: [proposal] }}
+        decided={{ status: "ready", items: [] }}
+        renderPending={(p) => (
+          <ProposalCard proposal={p} onDecide={vi.fn()} pending={false} error={null} />
+        )}
+        notices={{}}
+        onDismissNotice={vi.fn()}
+        hasMore={false}
+        loadingMore={false}
+        onLoadMore={vi.fn()}
+      />,
+    )
+    const card = view.getByRole("article")
+    expect(card.textContent).toContain("proposal · spec")
+    for (const line of lines.filter((l) => l !== "")) expect(card.textContent).toContain(line)
+    expect(card.textContent).not.toContain("…")
+    expect(view.container.querySelector("[class*='line-clamp']")).toBeNull()
+    expect(view.queryByRole("button", { name: "Show all" })).toBeNull()
+    expect(view.getByRole("button", { name: "Approve" })).toBeTruthy()
   })
 
   it("renders no inline style", () => {

@@ -206,6 +206,9 @@ describe("the policy editor: levels, Save, Discard", () => {
       ),
     ).toBeTruthy()
     // Discard goes back to what is saved, with no request
+    // The cause of the late extra request under load is UNVERIFIED (a refused 400 Save does not
+    // re-read). Letting any read in flight finish before counting is a guard, not a confirmed fix.
+    await waitFor(() => expect(app.queryClient.isFetching()).toBe(0))
     const before = hq.sent.length
     await app.user.click(app.getByRole("button", { name: "Discard" }))
     expect(levelButton(app, "Sentry error", "Observe").getAttribute("aria-pressed")).toBe("true")
