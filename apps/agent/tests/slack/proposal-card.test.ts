@@ -46,6 +46,29 @@ describe("a proposal card", () => {
     )
   })
 
+  test("a spec proposal's card has no Approve button and points to the app, and a fact card still has both buttons", () => {
+    const spec = { ...proposal, kind: "spec", slug: "checklist", body: { text: "x".repeat(2000) } }
+    const blocks = proposalCard(spec) as unknown as Block[]
+    const ids = blocks.flatMap((b) => b.elements ?? []).map((e) => e.action_id)
+    expect(ids.some((id) => id.startsWith("hq_proposal_approve"))).toBe(false)
+    expect(ids).toContain(`hq_proposal_reject:${proposal.id}:3`)
+    const text = blocks[0]?.text?.text ?? ""
+    expect(text).toContain("`spec/checklist`")
+    expect(text).toContain("Pricing")
+    expect(text).toContain("Said on the founders call")
+    expect(text).toContain(
+      "This is a spec: open Approvals in the hq app to read all of it and decide",
+    )
+    // The cut body is not shown at all: nothing here could be approved from it.
+    expect(text).not.toContain("xxxx")
+    const fact = proposalCard(proposal) as unknown as Block[]
+    const factIds = fact.flatMap((b) => b.elements ?? []).map((e) => e.action_id)
+    expect(factIds).toEqual([
+      `hq_proposal_approve:${proposal.id}:3`,
+      `hq_proposal_reject:${proposal.id}:3`,
+    ])
+  })
+
   test("is read by hq's own parser exactly as built: the two ends agree", () => {
     expect(parseActionId(proposalActionId("approve", proposal.id, 3))).toEqual({
       kind: "proposal",

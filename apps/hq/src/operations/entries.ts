@@ -82,7 +82,7 @@ export function entryOperations(deps: HqDeps) {
     path: "/v1/entries",
     summary: "List the brain's entries",
     description:
-      "Returns entries (facts, voice, decisions, playbooks, customers) with their newest version's " +
+      "Returns entries (facts, voice, decisions, playbooks, customers, specs) with their newest version's " +
       "title, ordered by kind then slug, one page at a time. Filter by kind, or by query (a " +
       "substring of the title or slug). Pass nextCursor back as cursor for the next page. Use " +
       "get_entry for the content, search_entries to search the text.",

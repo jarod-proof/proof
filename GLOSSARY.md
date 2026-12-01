@@ -228,6 +228,24 @@ everywhere: a new concept gets a line here before it gets code. Keep each entry 
   check pass, and every auto-merge unlock needs it for the undo checks.
 - **Founder decision** — a widening of what an agent may do without a founder, recorded in a founder's
   own words and committed as `FOUNDER_DECISIONS`. Undecided is the default: Observe and Open PR only.
+- **Goal** — what a founder wants to move: a name, a metric with a baseline and a target, and a state
+  (`draft`, `active`, `achieved`, `dropped`). Its current value is the founder's newest entry or the share of
+  its linked items that are done, else "Not reported".
+- **Spec** — a goal's written intent, kept as an `hq` entry of kind `spec`: outcome, acceptance checks, a
+  risk tier label, out of scope and planned steps. Its body text is always the exact rendering of its fields.
+- **Acceptance check** — one checkable line of a spec with the method that will verify it (`e2e`, `ci`,
+  `reviewer`, goal `metric` or a founder's own `manual` check). Nothing runs it in this phase: it shows its
+  method, never a pass or a fail.
+- **Planned step** — one line of a spec's breakdown with an owner role (design agent, builder, verifier,
+  founder). `Create items` turns each into a manual work item that waits in Triage, once per step.
+- **Metric binding** — where a goal's current value comes from: `founder` (typed in), `items_done` (the
+  percentage of linked items done) or `posthog`, which stays "Not connected".
+- **Design** — a founder's request for a screen or flow, drafted as one repo file `design/<slug>.<ext>` per
+  version on a factory branch. Its status is derived from facts, never set by hand.
+- **Design version** — one draft of a design: a branch, a pull request head sha and a capped snapshot of the
+  file. A push to its pull request voids an accept.
+- **Design comment** — a founder's note on a version, optionally pinned to a spot, with agent replies and a
+  resolved state. Comment text is data and renders as plain text.
 
 ## The web app
 

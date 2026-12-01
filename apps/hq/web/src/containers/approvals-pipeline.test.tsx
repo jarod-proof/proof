@@ -104,7 +104,7 @@ describe("Approvals: the pipeline section", () => {
     const region = await pipeline(app)
     // After the proposals' Needs you section, before Recently decided.
     const headings = [...app.container.querySelectorAll("h2")].map((h) => h.id)
-    expect(headings).toEqual(["needs-you", "work-needs", "recently-decided"])
+    expect(headings).toEqual(["needs-you", "work-needs", "design-reviews", "recently-decided"])
     expect(proposal.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     expect(region.querySelector("h2 span")?.textContent).toBe("4")
@@ -133,6 +133,9 @@ describe("Approvals: the pipeline section", () => {
     const hq = createFakeHq({
       proposals: [proposalFixture({ id: "p-1", title: "Tone of voice" })],
       workBoard: boardOfFour(),
+      // No design waits: the badge here is the proposal plus the pipeline.
+      designs: [],
+      designFiles: {},
     })
     const app = await renderApp({ path: "/app/approvals", hq })
     // 1 proposal plus 4 pipeline needs.

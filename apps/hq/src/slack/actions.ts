@@ -186,6 +186,11 @@ export function createSlackActionHandler(deps: SlackActionDeps) {
     userId: string,
   ): Promise<SlackActionResult> {
     const proposal = await getProposal(db, action.proposalId)
+    // A spec is never approved from a card, which shows a cut body: a card from before this
+    // change cannot approve one either. Reject stays.
+    if (action.decision === "approve" && proposal.kind === "spec") {
+      return unchanged("Approve a spec in the app, where the whole text is shown.")
+    }
     // The card names the version it was proposed against: a card for any other is out of date.
     if (proposal.baseVersion !== action.baseVersion) {
       return unchanged("This card is out of date: the proposal is for another version.")

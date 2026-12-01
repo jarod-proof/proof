@@ -1,3 +1,5 @@
+import { createProposal } from "@proof/hq/src/data/proposals"
+import { specBody } from "@proof/hq/src/data/spec-guard.test.helpers"
 import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import schedule from "../../agent/schedules/nightly-digest.js"
 import {
@@ -110,6 +112,30 @@ describe("the nightly digest", () => {
     const runs = (await hq.asAgent("GET", "/v1/runs")).body.runs ?? []
     const mine = runs.find((r) => (r as { task?: string }).task === "nightly digest")
     expect(mine).toMatchObject({ outcome: "succeeded", costUsd: 0 })
+  })
+
+  test("a pending spec proposal in the digest has no Approve button", async () => {
+    hq.newDay()
+    const spec = await createProposal(hq.db, {
+      kind: "spec",
+      slug: "digest-spec",
+      title: "Digest spec",
+      body: specBody(),
+      reason: "refined",
+      proposer: { type: "agent", id: "key_1" },
+      now: hq.now(),
+    })
+    hq.newDay()
+    const { posts, value } = deps()
+    await runNightlyDigest(value)
+    const ids = buttons(posts[0] as SlackMessage).filter((b) => b?.kind === "proposal")
+    const mine = ids.filter((b) => b?.proposalId === spec.id)
+    expect(mine).toEqual([
+      { kind: "proposal", decision: "reject", proposalId: spec.id, baseVersion: null },
+    ])
+    expect(JSON.stringify(posts[0]?.blocks)).toContain("open Approvals in the hq app")
+    // Fact cards from other tests, if still pending, keep both buttons: the card is by kind.
+    await hq.asFounder("POST", `/v1/proposals/${spec.id}/decision`, { decision: "reject" })
   })
 
   test("with nothing pending it still posts the summary, and says so", async () => {

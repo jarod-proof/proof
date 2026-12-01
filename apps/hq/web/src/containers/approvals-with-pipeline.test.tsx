@@ -145,7 +145,10 @@ describe("Approvals with the default (non-quiet) pipeline board", () => {
     await pipelineRegion(app)
     const paths = hq.sent.map((s) => s.path)
     expect(paths.filter((p) => p === "/v1/work/board")).toHaveLength(1)
-    expect(paths.filter((p) => p !== "/v1/proposals" && p !== "/v1/work/board").sort()).toEqual([
+    // The Design reviews section's own reads (the list and each design in review) are not counted.
+    const own = (p: string) =>
+      p !== "/v1/proposals" && p !== "/v1/work/board" && !p.startsWith("/v1/designs")
+    expect(paths.filter(own).sort()).toEqual([
       "/api/auth/get-session",
       "/v1/factory/status",
       "/v1/status",

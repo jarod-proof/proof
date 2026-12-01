@@ -34,6 +34,7 @@ import {
   type WorkActor,
   type WorkState,
 } from "../work/machine"
+import { isUniqueViolation } from "./entries"
 import { appendEvent } from "./work-events"
 
 export type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -566,14 +567,38 @@ function firstChars(text: string, max: number): string {
   return out
 }
 
+/** The ref a caller may pass to `createManualItem`: the shape of a uuid, lower-case hex. */
+export const MANUAL_REF_PATTERN = /^[0-9a-f-]{36}$/
+
+/** The item a manual signal with this external id already made, if any (a stored ref's answer). */
+async function findManualItem(
+  db: Database,
+  externalId: string,
+): Promise<{ itemId: string; displayId: string } | null> {
+  const [row] = await db
+    .select({ item: workItems })
+    .from(signals)
+    .innerJoin(workItems, eq(workItems.id, signals.itemId))
+    .where(and(eq(signals.source, "manual"), eq(signals.externalId, externalId)))
+  if (!row) return null
+  const item = toWorkItemRow(row.item)
+  return { itemId: item.id, displayId: item.displayId }
+}
+
 /**
  * A founder-made item: source `manual`, one manual signal (`manual:<uuid>` for both the external
  * id and the dedupe key, so it never joins another item). The body, when there is one, is the
  * signal's payload and the first 300 characters of it are its summary.
+ *
+ * With a `ref` (the shape of a uuid) the key is `manual:<ref>` instead of a random one, and the call
+ * is idempotent: under the dedupe key's advisory lock (the one `recordSignal` takes, so the two
+ * serialize) a stored `manual:<ref>` signal answers with its item and nothing is written. A caller
+ * that got past the lock to the unique `(source, external_id)` anyway rolls back whole, item
+ * included, and answers with the winner's item. Without a `ref` nothing changes: no lock, no lookup.
  */
 export async function createManualItem(
   db: Database,
-  input: { title: string; body?: string; repo: string; founderId: string; now: Date },
+  input: { title: string; body?: string; repo: string; ref?: string; founderId: string; now: Date },
 ): Promise<{ itemId: string; displayId: string }> {
   const title = checkText("title", input.title, { max: TITLE_MAX_CHARS })
   const repo = checkRepo(input.repo)
@@ -582,7 +607,13 @@ export async function createManualItem(
       ? undefined
       : checkText("body", input.body, { max: PAYLOAD_MAX_BYTES, allowEmpty: true })
   const payload = body ? checkPayload({ body }) : null
-  const key = `manual:${crypto.randomUUID()}`
+  if (
+    input.ref !== undefined &&
+    (typeof input.ref !== "string" || !MANUAL_REF_PATTERN.test(input.ref))
+  ) {
+    throw bad("ref must be 36 characters of lower-case hex and hyphens", "ref")
+  }
+  const key = `manual:${input.ref ?? crypto.randomUUID()}`
   const signal: StoredSignal = {
     source: "manual",
     externalId: key,
@@ -596,15 +627,31 @@ export async function createManualItem(
     payload,
     occurredAt: input.now,
   }
-  return db.transaction(async (tx) => {
-    const { item } = await createItemFromSignal(
-      tx,
-      signal,
-      { type: "founder", id: input.founderId },
-      input.now,
-    )
-    return { itemId: item.id, displayId: item.displayId }
-  })
+  const recorder: Actor = { type: "founder", id: input.founderId }
+  if (input.ref === undefined) {
+    return db.transaction(async (tx) => {
+      const { item } = await createItemFromSignal(tx, signal, recorder, input.now)
+      return { itemId: item.id, displayId: item.displayId }
+    })
+  }
+  try {
+    return await db.transaction(async (tx) => {
+      // The lock comes first: a call that waited behind its twin must see the twin's signal.
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`hq_signal:${key}`}, 0))`,
+      )
+      const seen = await findManualItem(tx as Database, key)
+      if (seen) return seen
+      const { item } = await createItemFromSignal(tx, signal, recorder, input.now)
+      return { itemId: item.id, displayId: item.displayId }
+    })
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      const seen = await findManualItem(db, key)
+      if (seen) return seen
+    }
+    throw error
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,3 +1,5 @@
+import { createProposal } from "@proof/hq/src/data/proposals"
+import { specBody } from "@proof/hq/src/data/spec-guard.test.helpers"
 import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import { hqMemory, proposalPolicy, searchQueryFrom } from "#lib/memory/hq.js"
 import { approvalContext, CALLERS, outcome } from "../helpers.js"
@@ -19,7 +21,17 @@ afterAll(async () => {
   await hq.close()
 })
 
-const provider = () => hqMemory({ hq: () => hq.client, runId: () => runId })
+/** The work tools' GitHub is never reached by these tests: tests/memory/hq-work.test.ts holds them. */
+const noGitHub = () => {
+  throw new Error("GitHub is not part of this test")
+}
+const provider = () =>
+  hqMemory({
+    hq: () => hq.client,
+    runId: () => runId,
+    github: noGitHub,
+    botLogin: () => Promise.reject(new Error("no GitHub App in this test")),
+  })
 
 const operation = {
   abortSignal: new AbortController().signal,
@@ -53,9 +65,41 @@ const run = (tool: unknown, input: unknown) =>
   })
 
 describe("the hq memory slot", () => {
-  test("its only write tool is a proposal: no save, remove or edit tool exists", async () => {
+  test("the only tools that write the brain are the proposals propose_entry and propose_spec_refinement; reply_design_comment and record_design_draft write design records only, and no tool edits, decides or approves an entry", async () => {
     const names = Object.keys(await toolsOf()).sort()
-    expect(names).toEqual(["get_entry", "propose_entry", "search_entries"])
+    // Every tool that can reach an entry's text is a proposal: nothing saves, edits, removes,
+    // decides or approves one.
+    expect(names.filter((name) => name.startsWith("propose_"))).toEqual([
+      "propose_entry",
+      "propose_spec_refinement",
+    ])
+    expect(
+      names.filter((name) => /^(save|edit|update|remove|delete|decide|approve)_/.test(name)),
+    ).toEqual([])
+    // The design records and the reads: the rest of the slot, none of which touches an entry.
+    expect(names.filter((name) => !name.startsWith("propose_"))).toEqual([
+      "get_entry",
+      "get_spec",
+      "list_design_requests",
+      "list_spec_refinements",
+      "record_design_draft",
+      "reply_design_comment",
+      "search_entries",
+    ])
+  })
+
+  test("the slot's tools are exactly these nine", async () => {
+    expect(Object.keys(await toolsOf()).sort()).toEqual([
+      "get_entry",
+      "get_spec",
+      "list_design_requests",
+      "list_spec_refinements",
+      "propose_entry",
+      "propose_spec_refinement",
+      "record_design_draft",
+      "reply_design_comment",
+      "search_entries",
+    ])
   })
 
   test("a summary-only run, the least trusted principal, cannot propose; builds and Slack can", async () => {
@@ -129,12 +173,47 @@ describe("the hq memory slot", () => {
     expect(messages.every((m) => typeof m.id === "string" && m.id.startsWith("entry:"))).toBe(true)
   })
 
+  test("the memory provider recalls a spec entry (the hit schema accepts it)", async () => {
+    const made = await createProposal(hq.db, {
+      kind: "spec",
+      slug: "recalled-spec",
+      title: "Recalled spec",
+      body: specBody(),
+      reason: "refined",
+      proposer: { type: "agent", id: "key_1" },
+      now: hq.now(),
+    })
+    await hq.asFounder("POST", `/v1/proposals/${made.id}/decision`, { decision: "approve" })
+    const messages = await recall("What should the checklist show on first load?")
+    expect(messages.map((m) => m.content).join("\n")).toContain("Recalled spec")
+  })
+
+  test("propose_entry's input schema rejects kind spec and its enum is still the five kinds", async () => {
+    const tools = await toolsOf()
+    const schema = (
+      tools.propose_entry as unknown as {
+        inputSchema: { safeParse(v: unknown): { success: boolean } }
+      }
+    ).inputSchema
+    const input = { slug: "s", title: "t", text: "x", reason: "r" }
+    expect(schema.safeParse({ ...input, kind: "spec" }).success).toBe(false)
+    for (const kind of ["fact", "voice", "decision", "playbook", "customer"]) {
+      expect(schema.safeParse({ ...input, kind }).success, kind).toBe(true)
+    }
+    const shape = (
+      tools.propose_entry as unknown as { inputSchema: { shape: { kind: { options: string[] } } } }
+    ).inputSchema.shape.kind.options
+    expect(shape).toEqual(["fact", "voice", "decision", "playbook", "customer"])
+  })
+
   test("a brain that cannot be reached costs the turn its context, not the turn", async () => {
     const down = hqMemory({
       hq: () => {
         throw new Error("hq is down")
       },
       runId: () => undefined,
+      github: noGitHub,
+      botLogin: () => Promise.reject(new Error("no GitHub App in this test")),
     })
     const result = await down.recall["turn.started"]({
       ...(operation as object),

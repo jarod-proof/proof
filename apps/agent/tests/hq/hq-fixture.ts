@@ -42,6 +42,8 @@ type Call = (method: "GET" | "POST", path: string, body?: unknown) => Promise<Hq
 export interface HqFixture {
   /** The agent's client, on the agent's key. */
   client: HqClient
+  /** The agent's key, for a second client of a test's own (one that spies on the requests). */
+  apiKey: string
   /** The fetch behind the client: an in-process hq. */
   fetch: typeof fetch
   /** Calls hq as the agent's key (for what the client has no method for, and for refusals). */
@@ -50,6 +52,8 @@ export interface HqFixture {
   asFounder: Call
   /** The founder's Slack user id, as hq's founders table holds it. */
   founderSlack: string
+  /** hq's database, for what only hq's own data layer can write (a spec proposal). */
+  db: Awaited<ReturnType<typeof createHqHarness>>["db"]
   /** hq's clock: what a Slack request must be signed near. */
   now: () => Date
   /** Moves hq's clock to the start of a fresh UTC day, so a test starts with an empty ledger. */
@@ -76,10 +80,12 @@ export async function createHqFixture(): Promise<HqFixture> {
     }
   return {
     client,
+    apiKey: key,
     fetch: inProcess,
     asAgent: as({ key }),
     asFounder: as({ cookie: person.cookie }),
     founderSlack,
+    db: hq.db,
     now: () => now,
     newDay: () => {
       now = new Date(Date.UTC(2031, 0, ++day + 1, 12))

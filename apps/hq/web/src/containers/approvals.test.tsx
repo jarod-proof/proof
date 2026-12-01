@@ -20,6 +20,9 @@ const QUIET_PIPELINE = workBoardFixture({
   stats: { ...workBoardFixture().stats, needsYou: 0, oldestWaitingMinutes: null },
 })
 
+/** No design waits for the founder (Phase 6: Approvals also lists design reviews as `article`s). */
+const NO_DESIGNS = { designs: [], designFiles: {} }
+
 const ALREADY = "Already decided. Refresh to see the result."
 
 const seeded = (count: number): Proposal[] =>
@@ -389,6 +392,7 @@ describe("the Approvals screen", () => {
         }),
       ],
       workBoard: QUIET_PIPELINE,
+      ...NO_DESIGNS,
     })
     const app = await renderApp({ path: "/app/approvals", hq })
     const article = await app.findByRole("article")
@@ -405,6 +409,7 @@ describe("the Approvals screen", () => {
     const hq = createFakeHq({
       proposals: [proposalFixture({ body: { text: "word ".repeat(8000) } })],
       workBoard: QUIET_PIPELINE,
+      ...NO_DESIGNS,
     })
     const app = await renderApp({ path: "/app/approvals", hq })
     const article = await app.findByRole("article")
@@ -417,6 +422,7 @@ describe("the Approvals screen", () => {
     const hq = createFakeHq({
       proposals: [proposalFixture({ status: "approved", decidedAt: "2026-11-17T10:00:00.000Z" })],
       workBoard: QUIET_PIPELINE,
+      ...NO_DESIGNS,
     })
     const app = await renderApp({ path: "/app/approvals", hq })
     expect(app.getAllByText(/^Loading /).length).toBeGreaterThan(0)
@@ -440,7 +446,7 @@ describe("the Approvals screen", () => {
   })
 
   it("nextCursor shows Load more and fetches the next page with the cursor", async () => {
-    const hq = createFakeHq({ proposals: seeded(30), workBoard: QUIET_PIPELINE })
+    const hq = createFakeHq({ proposals: seeded(30), workBoard: QUIET_PIPELINE, ...NO_DESIGNS })
     const app = await renderApp({ path: "/app/approvals", hq })
     await card(app, "Proposal 1")
     expect(app.getAllByRole("article")).toHaveLength(25)
@@ -485,7 +491,7 @@ describe("the Approvals screen", () => {
   })
 
   it("never calls decide on load, focus, visibility or retry", async () => {
-    const hq = createFakeHq({ proposals: seeded(3), workBoard: QUIET_PIPELINE })
+    const hq = createFakeHq({ proposals: seeded(3), workBoard: QUIET_PIPELINE, ...NO_DESIGNS })
     const app = await renderApp({ path: "/app/approvals", hq })
     await card(app, "Proposal 1")
     fireEvent.focus(window)

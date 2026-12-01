@@ -1,5 +1,7 @@
+import { createProposal } from "@proof/hq/src/data/proposals"
+import { specBody } from "@proof/hq/src/data/spec-guard.test.helpers"
 import { afterAll, beforeAll, describe, expect, test } from "vitest"
-import { createHqClient, HqError } from "#lib/hq/client.js"
+import { createHqClient, HqError, type SpecFields } from "#lib/hq/client.js"
 import { createHqFixture, type HqFixture } from "./hq-fixture.js"
 
 /**
@@ -193,6 +195,30 @@ describe("runs and spend", () => {
     expect((await hq.client.getSpendSummary({ day: "2000-01-01" })).totalUsd).toBe(0)
   })
 
+  test("the client parses a spec proposal row and a spec search hit", async () => {
+    // propose_entry refuses a spec, so it is made the way the request-bound path will make one.
+    const made = await createProposal(hq.db, {
+      kind: "spec",
+      slug: "client-spec",
+      title: "Client spec",
+      body: specBody(),
+      reason: "refined",
+      proposer: { type: "agent", id: "key_1" },
+      now: hq.now(),
+    })
+    const pending = await hq.client.listProposals({ status: "pending" })
+    expect(pending.proposals.find((p) => p.id === made.id)).toMatchObject({
+      kind: "spec",
+      slug: "client-spec",
+    })
+    const decided = await hq.asFounder("POST", `/v1/proposals/${made.id}/decision`, {
+      decision: "approve",
+    })
+    expect(decided.status).toBe(200)
+    const hits = await hq.client.searchEntries({ query: "checklist", kinds: ["spec"] })
+    expect(hits.find((h) => h.slug === "client-spec")).toMatchObject({ kind: "spec" })
+  })
+
   test("an unreachable hq is an UNREACHABLE error, not a hang", async () => {
     const down = createHqClient({
       baseUrl: "http://localhost:3100",
@@ -201,5 +227,171 @@ describe("runs and spend", () => {
     })
     const error = await down.getSpendAllowance().catch((e: unknown) => e)
     expect((error as HqError).code).toBe("UNREACHABLE")
+  })
+})
+
+describe("the intent and design methods (the paths hq serves)", () => {
+  const FIELDS: SpecFields = {
+    outcome: "A new workspace sees a short checklist on first load.",
+    outOfScope: [],
+    riskTier: 3,
+    riskNote: "Merge stays a founder approval.",
+    checks: [{ key: "first-load", text: "The checklist shows on first load", method: "e2e" }],
+    steps: [{ key: "build", text: "Build the checklist", role: "builder" }],
+  }
+  const asJson = (reply: { body: unknown }) => reply.body as Record<string, string>
+  const SHA = "a".repeat(40)
+
+  test("listSpecRefinements, getSpec and proposeSpecRefinement answer a founder's request with a pending proposal", async () => {
+    const goal = await hq.asFounder("POST", "/v1/goals", {
+      name: "Activation",
+      metric: { source: "founder", label: "Activation", unit: "%", baseline: 38, target: 50 },
+    })
+    const spec = await hq.asFounder("POST", "/v1/specs", {
+      goalId: asJson(goal).goalId,
+      slug: "client-checklist",
+      title: "Checklist",
+      repo: "acme/widgets",
+      fields: FIELDS,
+    })
+    const asked = await hq.asFounder("POST", `/v1/specs/${asJson(spec).specId}/refinements`, {
+      instructions: "More steps",
+    })
+    const refinementId = asJson(asked).refinementId as string
+
+    const listed = await hq.client.listSpecRefinements()
+    expect(listed.find((r) => r.id === refinementId)).toMatchObject({
+      specSlug: "client-checklist",
+      baseVersion: 1,
+      instructions: "More steps",
+    })
+    const read = await hq.client.getSpec("client-checklist")
+    expect(read).toMatchObject({ slug: "client-checklist", readable: true, version: 1 })
+    expect(read.fields?.steps.map((s) => s.key)).toEqual(["build"])
+
+    const proposed = await hq.client.proposeSpecRefinement({
+      refinementId,
+      title: "Checklist",
+      fields: {
+        ...FIELDS,
+        steps: [...FIELDS.steps, { key: "ship", text: "Ship it", role: "founder" }],
+      },
+      reason: "Asked for more steps",
+    })
+    expect(proposed.status).toBe("pending")
+    expect((await hq.client.getSpec("client-checklist")).version).toBe(1)
+    // Answered once: the request is no longer "requested".
+    expect((await hq.client.listSpecRefinements()).map((r) => r.id)).not.toContain(refinementId)
+    await expect(hq.client.getSpec("no-such-spec")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      status: 404,
+    })
+  })
+
+  test("getDesign, listDesignRequests, recordDesignVersion, replyDesignComment and recordDesignPullRequest", async () => {
+    const made = await hq.asFounder("POST", "/v1/designs", {
+      name: "Client design",
+      slug: "client-design",
+      extension: "svg",
+      repo: "acme/widgets",
+    })
+    const designId = asJson(made).designId as string
+    // The tool needs these five fields and never the file's bytes.
+    expect(await hq.client.getDesign("client-design")).toEqual({
+      id: designId,
+      slug: "client-design",
+      extension: "svg",
+      repo: "acme/widgets",
+      name: "Client design",
+    })
+    expect(await hq.client.getDesign(designId)).toMatchObject({ slug: "client-design" })
+    await expect(hq.client.getDesign("no-such-design")).rejects.toMatchObject({ status: 404 })
+
+    expect((await hq.client.listDesignRequests()).map((d) => d.designId)).toContain(designId)
+
+    const branch = "agent/design-client-design-v1"
+    const version = { designId, branch, headSha: SHA, summary: "First", content: "<svg/>" }
+    expect(await hq.client.recordDesignVersion({ ...version, branchPrefix: "agent/" })).toEqual({
+      versionNumber: 1,
+    })
+    // Idempotent on the branch and head.
+    expect(await hq.client.recordDesignVersion({ ...version, branchPrefix: "agent/" })).toEqual({
+      versionNumber: 1,
+    })
+    // A prefix that is not the branch's is hq's refusal.
+    await expect(
+      hq.client.recordDesignVersion({
+        ...version,
+        branch: "other/design-client-design-v1",
+        branchPrefix: "agent/",
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+
+    expect(
+      await hq.client.recordDesignPullRequest({ branch, number: 9, state: "open", headSha: SHA }),
+    ).toEqual({ matched: true })
+    expect(
+      await hq.client.recordDesignPullRequest({
+        branch: "agent/design-nothing-v1",
+        number: 10,
+        state: "open",
+      }),
+    ).toEqual({ matched: false })
+
+    const comment = await hq.asFounder("POST", `/v1/designs/${designId}/comments`, {
+      designId,
+      body: "Bigger",
+    })
+    const reply = await hq.client.replyDesignComment({
+      commentId: asJson(comment).commentId as string,
+      body: "Done",
+      inVersion: 1,
+      resolves: true,
+    })
+    expect(reply.state).toBe("resolved")
+    expect(typeof reply.replyId).toBe("string")
+  })
+
+  test("the client has no method that decides, accepts, creates items or requests anything", () => {
+    const names = Object.keys(hq.client)
+    // The founder's operations (I22): none has a method here, so none can be called by mistake.
+    for (const name of [
+      "acceptDesignVersion",
+      "createItemsFromSpec",
+      "requestDesign",
+      "requestSpecRefinement",
+      "commentOnDesign",
+      "resolveDesignComment",
+      "createGoal",
+      "setGoalValue",
+      "updateGoal",
+      "createSpec",
+      "editSpec",
+      "decideProposal",
+      "approveMerge",
+    ]) {
+      expect(names, name).not.toContain(name)
+    }
+    for (const name of [
+      "listSpecRefinements",
+      "getSpec",
+      "proposeSpecRefinement",
+      "listDesignRequests",
+      "getDesign",
+      "recordDesignVersion",
+      "replyDesignComment",
+      "recordDesignPullRequest",
+    ]) {
+      expect(names, name).toContain(name)
+    }
+  })
+
+  test("the agent's key cannot reach the founder's design and intent operations", async () => {
+    for (const [path, body] of [
+      ["/v1/designs", { name: "X", slug: "x", extension: "svg", repo: "acme/widgets" }],
+      ["/v1/goals", { name: "X" }],
+    ] as const) {
+      expect((await hq.asAgent("POST", path, body)).status, path).toBe(403)
+    }
   })
 })

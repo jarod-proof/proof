@@ -43,6 +43,15 @@ describe("built css", () => {
     expect(css).toMatch(/\.rounded-shell\s*\{[^}]*border-radius:\s*(?:var\(--radius-shell\)|14px)/)
   })
 
+  it("generates a left and a top class for each of the 21 pin positions (a pin has no inline style)", () => {
+    for (let v = 0; v <= 100; v += 5) {
+      for (const side of ["left", "top"]) {
+        const rule = new RegExp(`\\.${side}-\\\\\\[${v}\\\\%\\\\\\][^{]*\\{\\s*${side}:\\s*${v}%?`)
+        expect(rule.test(css), `${side}-[${v}%]`).toBe(true)
+      }
+    }
+  })
+
   it("references only /app/assets/ in url() and never a data: URL", () => {
     const urls = [...css.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g)].map((m) => m[1] ?? "")
     expect(urls.length).toBeGreaterThan(0)

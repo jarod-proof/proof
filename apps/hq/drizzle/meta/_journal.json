@@ -71,6 +71,20 @@
       "when": 1795587187194,
       "tag": "0009_policy_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796076248932,
+      "tag": "0010_intent",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796078989512,
+      "tag": "0011_designs",
+      "breakpoints": true
     }
   ]
 }

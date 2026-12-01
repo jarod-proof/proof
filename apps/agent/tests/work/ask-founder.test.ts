@@ -311,6 +311,10 @@ describe("the tool and the orchestrator's instructions", () => {
     expect(paragraph).not.toContain("—")
   })
 
+  test("the instructions sentence lists specs among the kinds", () => {
+    expect(text).toContain("facts, voice, decisions, playbooks, customers, specs")
+  })
+
   test("the rest of the instructions are intact", () => {
     for (const heading of [
       "# Identity",

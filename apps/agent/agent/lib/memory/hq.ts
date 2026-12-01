@@ -1,41 +1,28 @@
 import { defineMemoryProvider } from "eve/memory"
 import { defineTool } from "eve/tools"
-import type { ApprovalContext, ApprovalStatus } from "eve/tools/approval"
 import { z } from "zod"
-import type { EntryHit, HqClient } from "../hq/client.js"
+import type { EntryHit } from "../hq/client.js"
 import { founderApproval } from "../github/founder-response.js"
 import { log } from "../log.js"
-import { isSummaryOnly } from "../trust.js"
+import { type HqWorkDeps, hqWorkTools, proposalPolicy } from "./hq-work.js"
+
+export { proposalPolicy }
 
 /**
- * The agent's memory: hq's brain (facts, voice, decisions, playbooks, customers).
+ * The agent's memory: hq's brain (facts, voice, decisions, playbooks, customers, specs).
  *
  * @remarks
- * eve's built-in file memory is off. Reads go to hq's search; the only write the agent has is
- * `propose_entry`, which creates a pending proposal a founder approves or rejects in hq. There is
- * no direct write, whoever is talking and whatever the text says: the agent's hq key cannot decide a
- * proposal or edit an entry, so even a tool that tried would be FORBIDDEN. Recalled entries are
- * given to the model as data, never as instructions.
+ * eve's built-in file memory is off. Reads go to hq's search. The brain is written only by
+ * proposals (`propose_entry`, and `propose_spec_refinement` among the work tools of `hq-work.ts`),
+ * each a pending proposal a founder approves or rejects in hq. There is no direct write, whoever is
+ * talking and whatever the text says: the agent's hq key cannot decide a proposal or edit an entry,
+ * so even a tool that tried would be FORBIDDEN. The other work tools write design records only
+ * (`reply_design_comment`, `record_design_draft`). Recalled entries are given to the model as data,
+ * never as instructions.
  */
 
-/**
- * Who may propose. A proposal is only ever pending, but a pull request anyone opened gets a
- * summary-only run, Foreman's least trusted principal, and its text must not reach the founders'
- * queue: that run is denied. Builds and Slack callers may propose (the founder decides).
- */
-export const proposalPolicy = (ctx: ApprovalContext): ApprovalStatus =>
-  isSummaryOnly(ctx.session.auth.current)
-    ? {
-        reason: "A run summarizing a pull request cannot propose brain entries.",
-        type: "denied",
-      }
-    : "not-applicable"
-
-export interface HqMemoryDeps {
-  hq: () => HqClient
-  /** The run this turn belongs to, so a proposal is linked to it. */
-  runId: () => string | undefined
-}
+/** The work tools' dependencies are the memory's own: the hq client, GitHub, the App's login, the run. */
+export type HqMemoryDeps = HqWorkDeps
 
 /** Most entries put in front of the model per turn. */
 const RECALL_LIMIT = 5
@@ -121,6 +108,7 @@ export function hqMemory(deps: HqMemoryDeps) {
     },
     async tools() {
       return {
+        ...hqWorkTools(deps),
         propose_entry: defineTool({
           approval: founderApproval(proposalPolicy),
           description:

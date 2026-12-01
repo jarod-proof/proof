@@ -51,32 +51,45 @@ const button = (text: string, actionId: string, style?: "primary" | "danger") =>
   ...(style === undefined ? {} : { style }),
 })
 
-/** One pending proposal: what it says, why, which version it was made against, and two buttons. */
+/** The line a spec's card carries instead of its text and its Approve button. */
+export const SPEC_CARD_LINE =
+  "This is a spec: open Approvals in the hq app to read all of it and decide"
+
+/**
+ * One pending proposal: what it says, why, which version it was made against, and two buttons.
+ * A spec is the exception: its card is cut at 600 characters like any other, and a spec is never
+ * approved from a cut text, so the card names it, gives the reason, points to the app and has
+ * Reject only. hq refuses an approve click on a spec as well (`apps/hq/src/slack/actions.ts`), so
+ * a card posted before this change cannot approve one either.
+ */
 export function proposalCard(proposal: PendingProposal): SlackBlock[] {
   const against =
     proposal.baseVersion === null ? "a new entry" : `a change to version ${proposal.baseVersion}`
+  const isSpec = proposal.kind === "spec"
+  const head = `*${escapeMrkdwn(clip(proposal.title, 120))}*  \`${escapeMrkdwn(proposal.kind)}/${escapeMrkdwn(proposal.slug)}\` (${against})`
+  const why = `_Why:_ ${escapeMrkdwn(clip(flat(proposal.reason), 300))}`
+  const lines = isSpec
+    ? [head, why, SPEC_CARD_LINE]
+    : [head, escapeMrkdwn(clip(flat(proposal.body.text), 600)), why]
   return [
     {
       type: "section",
       block_id: `hq_proposal_${proposal.id}`.slice(0, 255),
-      text: {
-        type: "mrkdwn",
-        text: [
-          `*${escapeMrkdwn(clip(proposal.title, 120))}*  \`${escapeMrkdwn(proposal.kind)}/${escapeMrkdwn(proposal.slug)}\` (${against})`,
-          escapeMrkdwn(clip(flat(proposal.body.text), 600)),
-          `_Why:_ ${escapeMrkdwn(clip(flat(proposal.reason), 300))}`,
-        ].join("\n"),
-      },
+      text: { type: "mrkdwn", text: lines.join("\n") },
     },
     {
       type: "actions",
       block_id: `hq_proposal_actions_${proposal.id}`.slice(0, 255),
       elements: [
-        button(
-          "Approve",
-          proposalActionId("approve", proposal.id, proposal.baseVersion),
-          "primary",
-        ),
+        ...(isSpec
+          ? []
+          : [
+              button(
+                "Approve",
+                proposalActionId("approve", proposal.id, proposal.baseVersion),
+                "primary",
+              ),
+            ]),
         button("Reject", proposalActionId("reject", proposal.id, proposal.baseVersion), "danger"),
       ],
     },

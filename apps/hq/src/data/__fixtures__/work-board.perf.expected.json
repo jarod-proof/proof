@@ -1471,6 +1471,14 @@
     },
     "autonomy": {
       "paused": false
+    },
+    "intent": {
+      "activeGoals": 0,
+      "specsAwaitingItems": 0,
+      "pickup": "ask"
+    },
+    "designs": {
+      "waitingForYou": 0
     }
   },
   "list": [

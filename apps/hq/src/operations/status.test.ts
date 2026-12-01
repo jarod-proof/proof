@@ -34,6 +34,8 @@ interface StatusJson {
     openQuestions: number
   } | null
   autonomy: { paused: boolean }
+  intent: { activeGoals: number; specsAwaitingItems: number; pickup: string }
+  designs: { waitingForYou: number }
 }
 
 // get_factory_status over the real app on PGlite, with the clock fixed at 2026-11-17T12:00:00Z.
@@ -147,6 +149,8 @@ describe("get_factory_status (PGlite)", () => {
     expect(Object.keys(body).sort()).toEqual([
       "allowance",
       "autonomy",
+      "designs",
+      "intent",
       "now",
       "pendingProposals",
       "runners",
@@ -250,6 +254,8 @@ describe("get_factory_status (PGlite)", () => {
     expect(Object.keys(body).sort()).toEqual([
       "allowance",
       "autonomy",
+      "designs",
+      "intent",
       "now",
       "pendingProposals",
       "runners",
@@ -292,9 +298,20 @@ describe("get_factory_status (PGlite)", () => {
     await resumeAgents(hq.db, { founderId: founder.userId, now: NOW })
     const idle = await ok()
     expect(Object.keys(idle).sort()).toEqual(
-      ["allowance", "autonomy", "now", "pendingProposals", "runners", "work"].sort(),
+      [
+        "allowance",
+        "autonomy",
+        "designs",
+        "intent",
+        "now",
+        "pendingProposals",
+        "runners",
+        "work",
+      ].sort(),
     )
     expect(idle.autonomy).toEqual({ paused: false })
+    expect(idle.intent).toEqual({ activeGoals: 0, specsAwaitingItems: 0, pickup: "ask" })
+    expect(idle.designs).toEqual({ waitingForYou: 0 })
     expect(idle.runners).toHaveLength(3)
     await pauseAgents(hq.db, { founderId: founder.userId, note: "hold", now: NOW })
     try {
@@ -347,6 +364,30 @@ describe("get_factory_status (PGlite)", () => {
     expect(tools.map((t) => t.name)).toContain("get_factory_status")
     await client.close()
   })
+
+  it("OpenAPI says both intent counts are non-negative, as the web fake's strict shape does", async () => {
+    const doc = await (await hq.app.request(`${BASE}/openapi.json`)).json()
+    const text = JSON.stringify(doc)
+    const at = text.indexOf("specsAwaitingItems")
+    expect(at).toBeGreaterThan(-1)
+    // find the intent object schema: both counts carry a minimum of 0
+    const find = (node: unknown): unknown => {
+      if (node && typeof node === "object") {
+        const props = (node as { properties?: Record<string, unknown> }).properties
+        if (props && "specsAwaitingItems" in props && "activeGoals" in props) return props
+        for (const v of Object.values(node)) {
+          const hit = find(v)
+          if (hit) return hit
+        }
+      }
+      return undefined
+    }
+    const props = find(doc) as Record<string, { minimum?: number }> | undefined
+    expect(props?.activeGoals?.minimum).toBe(0)
+    expect(props?.specsAwaitingItems?.minimum).toBe(0)
+    const designs = (JSON.stringify(doc).match(/"waitingForYou":\{[^}]*\}/) ?? [""])[0]
+    expect(designs).toContain('"minimum":0')
+  })
 })
 
 // An hq deployed before step 05 has no work tables: the older screens must keep working.
@@ -390,6 +431,8 @@ describe("get_factory_status without the work tables (PGlite)", () => {
       expect(Object.keys(body).sort()).toEqual([
         "allowance",
         "autonomy",
+        "designs",
+        "intent",
         "now",
         "pendingProposals",
         "runners",

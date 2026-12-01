@@ -96,6 +96,12 @@ export function proposalOperations(deps: HqDeps) {
       },
     ],
     handler: async (input, { caller }) => {
+      // A spec comes only from the request-bound refinement path, never from a free proposal.
+      if (input.kind === "spec") {
+        throw new AppError("BAD_REQUEST", "A spec cannot be proposed with propose_entry", {
+          hint: "Refine a spec with propose_spec_refinement",
+        })
+      }
       const row = await createProposal(db, { ...input, proposer: authorOf(caller), now: now() })
       return { proposalId: row.id, status: "pending" as const }
     },

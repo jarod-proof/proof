@@ -17,7 +17,11 @@ export function statusOperations({ db, now }: HqDeps) {
       "Eve spend allowance, as get_spend_allowance reports it, and work: how many work items are " +
       "in flight, wait for a founder, have a merge approval pending or an open question (null " +
       "before the work tables exist) and autonomy.paused, whether a founder paused " +
-      "every agent. hq has no runner heartbeat or " +
+      "every agent. intent counts the active goals and the specs that wait for their items and " +
+      "says how refinement requests are picked up. designs.waitingForYou counts the designs with a " +
+      "version in review that a founder can act on: a design whose newest version was merged " +
+      "without acceptance is left out unless a thread waits for a founder (a design with no pull " +
+      "request, a closed one or a moved version still counts). hq has no runner heartbeat or " +
       "slots, so nothing here says a runner is online, busy or stuck. A box run never reports " +
       "an end: its lastOutcome is always null.",
     permissions: { hq_run: ["read"], hq_proposal: ["read"], hq_spend: ["read"] },
@@ -52,6 +56,35 @@ export function statusOperations({ db, now }: HqDeps) {
           paused: z.boolean().describe("A founder paused every agent: no new attempt starts"),
         })
         .describe("The kill switch; get_autonomy_policy says who paused and when"),
+      intent: z
+        .object({
+          activeGoals: z.number().int().nonnegative().describe("Goals whose state is active"),
+          specsAwaitingItems: z
+            .number()
+            .int()
+            .nonnegative()
+            .describe("Specs of an active goal whose newest body has a step with no item yet"),
+          pickup: z
+            .enum(["dispatch", "ask"])
+            .describe(
+              "ask: no schedule starts a model session for a request; dispatch: a schedule does",
+            ),
+        })
+        .describe("Goals and specs; a spec whose newest body does not parse is not counted"),
+      designs: z
+        .object({
+          waitingForYou: z
+            .number()
+            .int()
+            .nonnegative()
+            .describe(
+              "Designs with a version in review that a founder can act on: a version is drafted and " +
+                "no founder has answered. Not counted: a design whose newest version was merged " +
+                "without acceptance (never accepted, or accepted and then voided), unless a thread waits for a founder. Still counted: an in-review " +
+                "design with no pull request, a closed pull request or a moved version",
+            ),
+        })
+        .describe("Designs; get_design says what each one waits for"),
     }),
     hints: { readOnly: true, idempotent: true },
     examples: [{ input: {} }],
@@ -69,6 +102,8 @@ export function statusOperations({ db, now }: HqDeps) {
         allowance: toAllowanceReply(status.allowance),
         work: status.work,
         autonomy: status.autonomy,
+        intent: status.intent,
+        designs: status.designs,
       }
     },
   })
