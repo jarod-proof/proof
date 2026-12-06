@@ -1,6 +1,7 @@
 import type { z } from "zod"
 
 import type { GoalState } from "../../../src/intent/constants"
+import type { SdlcRange } from "../../../src/metrics/constants"
 import type { SpecFields } from "../../../src/intent/spec-body"
 import { errorFromReply, HqError } from "./errors"
 import {
@@ -49,6 +50,19 @@ import {
   questionViewSchema,
   type ReadinessView,
   readinessSchema,
+  type SdlcView,
+  sdlcViewSchema,
+  type CreatedExperiment,
+  createdExperimentSchema,
+  type ExperimentDraftInput,
+  experimentDecisionReplySchema,
+  type ExperimentView,
+  type ProposalDecisionReply,
+  proposalDecisionReplySchema,
+  type ReplayReport,
+  replayReportSchema,
+  type TuningView,
+  tuningViewSchema,
   refinementRequestedSchema,
   resolvedReplySchema,
   resumeReplySchema,
@@ -221,6 +235,39 @@ export interface HqClient {
   }): Promise<{ refinementId: string; status: "requested"; baseVersion: number }>
   /** Idempotent: a second call creates nothing and lists the items the first made. */
   createItemsFromSpec(specId: string): Promise<ItemsFromSpec>
+
+  // SDLC (Phase 7): a read only.
+  /** GET /v1/sdlc?range=24h|7d|30d. */
+  getSdlc(input: { range: SdlcRange }): Promise<SdlcView>
+
+  // Tuning (Phase 7). The read is a GET and the replay a POST that writes nothing; the other three
+  // are a founder's decisions, one POST per call through the signed-in session, never retried. There
+  // is no method for run_tuner or run_experiment_sweep: they are the agent's.
+  /** GET /v1/tuning. */
+  getTuning(): Promise<TuningView>
+  /**
+   * POST /v1/experiments: saves the policy with the change and starts the trial. `bad-request`
+   * carries a refusal's own violations as in a policy save; `conflict` for a held path or three
+   * open experiments.
+   */
+  createExperiment(input: ExperimentDraftInput): Promise<CreatedExperiment>
+  /** `conflict` (409) for a keep that is not waiting for a founder or an experiment already decided. */
+  decideExperiment(input: {
+    experimentId: string
+    decision: "keep" | "revert"
+    note?: string
+  }): Promise<{ status: ExperimentView["status"] }>
+  /** `conflict` when the policy moved since the proposal or it was already decided. */
+  decideTuningProposal(input: {
+    proposalId: string
+    decision: "start" | "promote" | "decline"
+    note?: string
+  }): Promise<ProposalDecisionReply>
+  /** POST /v1/tuning/replay: a dry run on past incidents; reads only. */
+  replayPolicyChange(input: {
+    changes: { path: string; after: unknown }[]
+    days?: number
+  }): Promise<ReplayReport>
 
   // Designs (Phase 6).
   /** GET /v1/designs. */
@@ -458,6 +505,26 @@ export function createHqClient(opts: { baseUrl?: string; fetch?: typeof fetch } 
       }),
     createItemsFromSpec: (specId) =>
       get(itemsFromSpecSchema, { method: "POST", path: `/v1/specs/${part(specId)}/items` }),
+    getSdlc: ({ range }) =>
+      get(sdlcViewSchema, { method: "GET", path: "/v1/sdlc", query: { range } }),
+    getTuning: () => get(tuningViewSchema, { method: "GET", path: "/v1/tuning" }),
+    createExperiment: (input) =>
+      get(createdExperimentSchema, { method: "POST", path: "/v1/experiments", body: input }),
+    decideExperiment: ({ experimentId, ...body }) =>
+      get(experimentDecisionReplySchema, {
+        method: "POST",
+        path: `/v1/experiments/${part(experimentId)}/decision`,
+        // The id is in the path and in the input too, as hq's operation declares it.
+        body: { experimentId, ...body },
+      }),
+    decideTuningProposal: ({ proposalId, ...body }) =>
+      get(proposalDecisionReplySchema, {
+        method: "POST",
+        path: `/v1/tuning/proposals/${part(proposalId)}/decision`,
+        body: { proposalId, ...body },
+      }),
+    replayPolicyChange: (input) =>
+      get(replayReportSchema, { method: "POST", path: "/v1/tuning/replay", body: input }),
     listDesigns: () => get(designsReplySchema, { method: "GET", path: "/v1/designs" }),
     getDesign: (designRef) =>
       get(designDetailSchema, { method: "GET", path: `/v1/designs/${part(designRef)}` }),

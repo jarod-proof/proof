@@ -6,6 +6,7 @@ import { z } from "zod"
 import {
   ATTEMPT_BOUNDS,
   DEFAULT_AFTER_MINUTES_BOUNDS,
+  GUARDRAIL_LIMIT_BOUNDS,
   HARD_CEILING,
   HEADROOM_RESERVE_BOUNDS,
   JOURNEY_ID_PATTERN,
@@ -19,6 +20,7 @@ import {
   SIGNAL_CLASSES,
 } from "./constants"
 import { matchesGlob } from "./glob"
+import { DEFAULT_GUARDRAILS, GUARDRAIL_IDS } from "./guardrails"
 import { unlockReached } from "./readiness"
 import type {
   FounderDecisions,
@@ -76,6 +78,20 @@ function buildSchema(strict: boolean) {
     }),
     notifications: obj(Object.fromEntries(NOTIFICATION_EVENTS.map((e) => [e, channel]))),
     sandboxTools: z.array(z.string()).max(PATH_LIST_MAX),
+    // Only `limit` is tunable: kind and direction are pinned to each id's default, so a save can
+    // never invert a guardrail. The limit's range is a rule (below), like the other counts.
+    guardrails: obj(
+      Object.fromEntries(
+        GUARDRAIL_IDS.map((id) => [
+          id,
+          obj({
+            kind: z.literal(DEFAULT_GUARDRAILS[id].kind),
+            direction: z.literal(DEFAULT_GUARDRAILS[id].direction),
+            limit: z.number(),
+          }),
+        ]),
+      ),
+    ),
   })
 }
 
@@ -120,6 +136,10 @@ function shapeViolations(issues: readonly z.core.$ZodIssue[]): Violation[] {
 
 const inRange = (n: number, [lo, hi]: readonly [number, number]): boolean =>
   Number.isInteger(n) && n >= lo && n <= hi
+
+/** A guardrail limit: a finite number in [lo, hi], not necessarily whole. */
+export const guardrailLimitInRange = (n: unknown, [lo, hi]: readonly [number, number]): boolean =>
+  typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi
 
 function rules(
   policy: PolicyConfig,
@@ -197,6 +217,18 @@ function rules(
   for (const [path, value, [lo, hi]] of ranged) {
     if (!inRange(value, [lo, hi])) {
       add(path, "budget_out_of_range", `${path} is a whole number from ${lo} to ${hi}`)
+    }
+  }
+
+  // Guardrail limits: a number in the id's range (not whole: attemptsPerFix is 1.5).
+  for (const id of GUARDRAIL_IDS) {
+    const [lo, hi] = GUARDRAIL_LIMIT_BOUNDS[id]
+    if (!guardrailLimitInRange(policy.guardrails[id].limit, [lo, hi])) {
+      add(
+        `guardrails.${id}.limit`,
+        "budget_out_of_range",
+        `guardrails.${id}.limit is a number from ${lo} to ${hi}`,
+      )
     }
   }
 

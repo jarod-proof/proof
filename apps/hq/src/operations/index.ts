@@ -11,9 +11,11 @@ import { policyOperations } from "./policy"
 import { proposalOperations } from "./proposals"
 import { readinessOperations } from "./readiness"
 import { runOperations } from "./runs"
+import { sdlcOperations } from "./sdlc"
 import { defineOperation, type HqDeps } from "./shared"
 import { spendOperations } from "./spend"
 import { statusOperations } from "./status"
+import { tuningOperations } from "./tuning"
 import { workAttemptOperations } from "./work-attempts"
 import { workFounderOperations } from "./work-founder"
 import { workReadOperations } from "./work-read"
@@ -45,9 +47,13 @@ const hq_status = defineOperation({
 
 /** Every operation hq serves: one registry for REST, MCP, OpenAPI and llms.txt. */
 export function createHqOperations(deps: HqDeps) {
+  // One answer to "does a registered operation enforce the autonomy levels?" for every operation that
+  // reports or relies on it. the policy-dispatch operation is conditional and no production boot registers
+  // it, so the levels are recorded, not enforced.
+  const policyDispatchRegistered = false
   return defineRegistry([
     hq_status,
-    ...autonomyOperations(deps),
+    ...autonomyOperations(deps, undefined, { policyDispatchRegistered }),
     ...designOperations(deps),
     ...digestOperations(deps),
     ...enforceOperations(deps),
@@ -57,8 +63,10 @@ export function createHqOperations(deps: HqDeps) {
     ...proposalOperations(deps),
     ...readinessOperations(deps),
     ...runOperations(deps),
+    ...sdlcOperations(deps),
     ...spendOperations(deps),
     ...statusOperations(deps),
+    ...tuningOperations(deps, undefined, { policyDispatchRegistered }),
     ...workAttemptOperations(deps),
     ...workFounderOperations(deps),
     ...workReadOperations(deps),

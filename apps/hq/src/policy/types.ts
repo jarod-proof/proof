@@ -1,4 +1,5 @@
 // The shapes of the policy engine. Types only: no runtime code.
+import type { GuardrailConfig, GuardrailId } from "./guardrails"
 import type {
   Level,
   NotificationChannel,
@@ -35,6 +36,11 @@ export interface PolicyConfig {
   notifications: Record<NotificationEvent, NotificationChannel>
   /** A subset of KNOWN_SANDBOX_TOOLS, no duplicates. */
   sandboxTools: string[]
+  /**
+   * The limits the SDLC metrics judge against. Required in every body; a STORED version without the
+   * key reads as the defaults (`readPolicy` fills it), so an old client can never reset a limit.
+   */
+  guardrails: Record<GuardrailId, GuardrailConfig>
 }
 
 export interface FounderDecisions {

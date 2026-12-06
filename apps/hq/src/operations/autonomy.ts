@@ -34,6 +34,7 @@ import {
 } from "../policy/constants"
 import { autopilotOf, effectiveLevel } from "../policy/evaluate"
 import { FOUNDER_DECISIONS } from "../policy/founder-decisions"
+import { GUARDRAIL_IDS, type GuardrailId } from "../policy/guardrails"
 import type { FounderDecisions, SignalClass } from "../policy/types"
 import { validatePolicy } from "../policy/validate"
 import { defineOperation, type HqDeps, requireFounder } from "./shared"
@@ -99,6 +100,27 @@ const policyConfig = z
       >,
     ),
     sandboxTools: z.array(z.string()),
+    guardrails: z
+      .object(
+        Object.fromEntries(
+          GUARDRAIL_IDS.map((id) => [
+            id,
+            z.object({
+              kind: z.enum(["guardrail", "target"]),
+              direction: z.enum(["max", "min"]),
+              limit: z.number(),
+            }),
+          ]),
+        ) as Record<
+          GuardrailId,
+          z.ZodObject<{
+            kind: z.ZodEnum<{ guardrail: "guardrail"; target: "target" }>
+            direction: z.ZodEnum<{ max: "max"; min: "min" }>
+            limit: z.ZodNumber
+          }>
+        >,
+      )
+      .describe("The limits the SDLC metrics judge against; only each limit is tunable"),
   })
   .describe("The policy a founder edits: counts, minutes, paths, levels, channels and tool names")
 
@@ -125,14 +147,16 @@ const repoName = z
   .regex(/^[\w.-]+\/[\w.-]+$/, "Expected owner/name")
   .max(200)
 
-const unreadable = (error: PolicyUnreadable) =>
+/** An unreadable stored policy as an INTERNAL error that says so; `hint` replaces the default. */
+export const unreadable = (error: PolicyUnreadable, hint?: string) =>
   new AppError("INTERNAL", error.message, {
     expose: true,
     hint:
+      hint ??
       "A founder has to repair the stored policy; agents are refused until it reads again. " +
-      (error.version === null
-        ? ""
-        : `Save a repaired policy with baseVersion and replaceUnreadable both ${error.version}.`),
+        (error.version === null
+          ? ""
+          : `Save a repaired policy with baseVersion and replaceUnreadable both ${error.version}.`),
   })
 
 const iso = (d: Date | null) => (d === null ? null : d.toISOString())

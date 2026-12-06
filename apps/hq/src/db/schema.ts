@@ -55,6 +55,12 @@ import {
 } from "../design/constants"
 import { GOAL_STATES, METRIC_SOURCES, REFINEMENT_STATUSES } from "../intent/constants"
 
+// Phase 7: the tuning vocabulary. The schema imports it, never the reverse.
+import { GUARDRAIL_IDS } from "../policy/guardrails"
+import { METRIC_IDS } from "../metrics/constants"
+import { EXPERIMENT_DECISIONS, EXPERIMENT_STATUSES, LADDER_CLASSES } from "../tuning/constants"
+import type { TuningChange } from "../tuning/types"
+
 /**
  * hq's own tables live in the `hq` Postgres schema, beside starter's auth tables in `public`
  * (both sets sit in the hq database, HQ_DATABASE_URL). Task 5 adds the brain's entries and
@@ -968,4 +974,125 @@ export const designReplies = hq.table(
     createdAt: at("created_at").notNull(),
   },
   (t) => [index("design_replies_comment_idx").on(t.commentId)],
+)
+
+/** What an experiment's history records; the events table is append-only (migration 0013). */
+export const EXPERIMENT_EVENT_KINDS = [
+  "started",
+  "evaluated",
+  "guardrail_tripped",
+  "reverted",
+  "awaiting_founder",
+  "kept",
+  "superseded",
+  "revert_failed",
+] as const
+export type ExperimentEventKind = (typeof EXPERIMENT_EVENT_KINDS)[number]
+export const EXPERIMENT_ACTOR_TYPES = ["founder", "system"] as const
+export const EXPERIMENT_WINDOW_KINDS = ["items", "days"] as const
+export const EXPERIMENT_DIRECTIONS = ["lower", "higher"] as const
+export const TUNING_PROPOSAL_KINDS = ["experiment", "promotion"] as const
+export const TUNING_PROPOSAL_STATUSES = ["pending", "accepted", "declined"] as const
+export const TUNING_PROPOSAL_SOURCES = ["tuner", "earned_autonomy"] as const
+
+/**
+ * A trial of a policy change. `number` is the display number (`#<number>`): the database hands it
+ * out (generated always as identity), so an insert that sets it is refused. `changes` holds the
+ * paths with their `before` and `after`; `baseVersion` is the policy version read and
+ * `appliedVersion` the one the experiment saved; `endedVersion` is set when it is reverted. A
+ * status in `LIVE_EXPERIMENT_STATUSES` holds its paths. The row is updated as the trial moves;
+ * its history is `experiment_events`.
+ */
+export const experiments = hq.table(
+  "experiments",
+  {
+    id: text("id").primaryKey(),
+    number: integer("number").notNull().generatedAlwaysAsIdentity(),
+    title: text("title").notNull(),
+    hypothesis: text("hypothesis").notNull(),
+    status: text("status", { enum: EXPERIMENT_STATUSES }).notNull(),
+    scopeClass: text("scope_class", { enum: LADDER_CLASSES }),
+    changes: jsonb("changes").$type<TuningChange[]>().notNull(),
+    primaryMetric: text("primary_metric", { enum: METRIC_IDS }).notNull(),
+    primaryDirection: text("primary_direction", { enum: EXPERIMENT_DIRECTIONS }).notNull(),
+    guardrails: jsonb("guardrails")
+      .$type<{ id: (typeof GUARDRAIL_IDS)[number]; limit: number }[]>()
+      .notNull(),
+    windowKind: text("window_kind", { enum: EXPERIMENT_WINDOW_KINDS }).notNull(),
+    windowN: integer("window_n").notNull(),
+    autoKeep: boolean("auto_keep").notNull(),
+    widening: boolean("widening").notNull(),
+    baseVersion: integer("base_version").notNull(),
+    appliedVersion: integer("applied_version").notNull(),
+    endedVersion: integer("ended_version"),
+    baseline: jsonb("baseline").$type<Record<string, unknown>>().notNull(),
+    result: jsonb("result").$type<Record<string, unknown>>(),
+    decision: text("decision", { enum: EXPERIMENT_DECISIONS }),
+    decisionNote: text("decision_note"),
+    decidedBy: text("decided_by"),
+    decidedAt: at("decided_at"),
+    proposalId: text("proposal_id"),
+    startedBy: text("started_by").notNull(),
+    startedAt: at("started_at").notNull(),
+    createdAt: at("created_at").notNull(),
+  },
+  (t) => [
+    unique("experiments_number_unique").on(t.number),
+    index("experiments_status_idx").on(t.status),
+    check("experiments_title_length", sql`char_length(${t.title}) <= 120`),
+    check("experiments_hypothesis_length", sql`char_length(${t.hypothesis}) <= 500`),
+    check(
+      "experiments_changes_count",
+      sql`jsonb_typeof(${t.changes}) = 'array' AND jsonb_array_length(${t.changes}) BETWEEN 1 AND 3`,
+    ),
+    check(
+      "experiments_guardrails_count",
+      sql`jsonb_typeof(${t.guardrails}) = 'array' AND jsonb_array_length(${t.guardrails}) BETWEEN 1 AND 5`,
+    ),
+    check("experiments_window_n_positive", sql`${t.windowN} >= 1`),
+  ],
+)
+
+/** An experiment's history, forever (a trigger): only an insert changes what it says. */
+export const experimentEvents = hq.table(
+  "experiment_events",
+  {
+    id: text("id").primaryKey(),
+    experimentId: text("experiment_id")
+      .notNull()
+      .references(() => experiments.id),
+    at: at("at").notNull(),
+    kind: text("kind", { enum: EXPERIMENT_EVENT_KINDS }).notNull(),
+    actorType: text("actor_type", { enum: EXPERIMENT_ACTOR_TYPES }).notNull(),
+    actorId: text("actor_id").notNull(),
+    detail: jsonb("detail").$type<Record<string, unknown>>(),
+  },
+  (t) => [index("experiment_events_experiment_idx").on(t.experimentId, t.at)],
+)
+
+/**
+ * A change the tuner or the ladder proposes. `changes` is the state it was proposed against: a
+ * stale approval is a conflict. `dedupeKey` is unique, so a rule that fires again finds its row.
+ * `experimentId` is set once an accepted experiment proposal started one (no foreign key: the
+ * experiment row points back through `proposalId`).
+ */
+export const tuningProposals = hq.table(
+  "tuning_proposals",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind", { enum: TUNING_PROPOSAL_KINDS }).notNull(),
+    status: text("status", { enum: TUNING_PROPOSAL_STATUSES }).notNull(),
+    source: text("source", { enum: TUNING_PROPOSAL_SOURCES }).notNull(),
+    title: text("title").notNull(),
+    evidence: text("evidence").notNull(),
+    risk: text("risk").notNull(),
+    changes: jsonb("changes").$type<TuningChange[]>().notNull(),
+    signalClass: text("signal_class", { enum: LADDER_CLASSES }),
+    dedupeKey: text("dedupe_key").notNull(),
+    experimentId: text("experiment_id"),
+    createdAt: at("created_at").notNull(),
+    decidedBy: text("decided_by"),
+    decidedAt: at("decided_at"),
+  },
+  (t) => [unique("tuning_proposals_dedupe_key_unique").on(t.dedupeKey)],
 )

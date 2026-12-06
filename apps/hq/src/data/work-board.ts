@@ -71,7 +71,7 @@ import {
 } from "../work/machine"
 import type { PullRequestCheck, PullRequestState, ReviewerVerdict } from "../work/types"
 import { CONNECTED_VERIFIER_KINDS } from "./contract"
-import { parseUnits, unitsToUsd } from "./money"
+import { parseUnits, type Units, unitsToUsd } from "./money"
 import { BUCKET_MINUTES, MAX_BUCKETS, occurrenceBuckets } from "./verification"
 import {
   factsFrom,
@@ -1105,6 +1105,41 @@ function stagesFor(state: WorkState, stoppedAt: WorkState | null): WorkItemDetai
 }
 
 /**
+ * What each run cost: the sum of its `spend` ledger rows (exact units; `estimated` when any row is
+ * an estimate). The one source of an attempt's cost, for the item detail and for the SDLC loader.
+ * A run with no ledger row has no entry: its cost is unknown, never 0, and a run's end fields
+ * (`endedAt`, `outcome`, which a box run never reports) are never read.
+ */
+export async function runCostsByRun(
+  reader: Pick<Database, "select">,
+  runIds: readonly string[],
+  /** Count only ledger rows created before this instant (a past period's "cost known then"). */
+  before?: Date,
+): Promise<Map<string, { units: Units; estimated: boolean }>> {
+  if (runIds.length === 0) return new Map()
+  const costs = await reader
+    .select({
+      runId: spend.runId,
+      total: sql<string>`sum(${spend.amountUsd})::text`,
+      estimated: sql<boolean>`bool_or(${spend.estimated})`,
+    })
+    .from(spend)
+    .where(
+      and(
+        isNotNull(spend.runId),
+        inArray(spend.runId, [...runIds]),
+        before ? lt(spend.createdAt, before) : undefined,
+      ),
+    )
+    .groupBy(spend.runId)
+  const byRun = new Map<string, { units: Units; estimated: boolean }>()
+  for (const c of costs) {
+    if (c.runId !== null) byRun.set(c.runId, { units: parseUnits(c.total), estimated: c.estimated })
+  }
+  return byRun
+}
+
+/**
  * The views of attempt rows of one item: cost from the run's spend, why an abandoned one ended
  * (read from its event). One source for the item detail and for the operations that return an
  * attempt.
@@ -1115,18 +1150,7 @@ async function attemptViews(
   rows: AttemptRow[],
 ): Promise<AttemptViewData[]> {
   const runIds = [...new Set(rows.flatMap((a) => (a.runId ? [a.runId] : [])))]
-  const costs = runIds.length
-    ? await tx
-        .select({
-          runId: spend.runId,
-          total: sql<string>`sum(${spend.amountUsd})::text`,
-          estimated: sql<boolean>`bool_or(${spend.estimated})`,
-        })
-        .from(spend)
-        .where(and(isNotNull(spend.runId), inArray(spend.runId, runIds)))
-        .groupBy(spend.runId)
-    : []
-  const costOf = new Map(costs.map((c) => [c.runId, c]))
+  const costOf = await runCostsByRun(tx, runIds)
   const abandoned = rows.length
     ? await tx
         .select({ detail: workItemEvents.detail })
@@ -1184,7 +1208,7 @@ async function attemptViews(
       sessionId: a.sessionId,
       externalRef: a.externalRef,
       leaseExpiresAt: a.leaseExpiresAt,
-      costUsd: cost ? unitsToUsd(parseUnits(cost.total)) : null,
+      costUsd: cost ? unitsToUsd(cost.units) : null,
       costEstimated: cost?.estimated ?? false,
       endReason,
     }

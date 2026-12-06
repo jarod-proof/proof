@@ -23,6 +23,8 @@ export interface NavItem {
     | "/intent"
     | "/approvals"
     | "/designs"
+    | "/sdlc"
+    | "/tuning"
     | "/readiness"
     | "/runner"
     | (string & {})
@@ -43,6 +45,8 @@ export const NAV_ITEMS: readonly NavItem[] = [
     badgeKey: "pendingProposals",
   },
   { key: "designs", label: "Designs", to: "/designs", icon: "designs" },
+  { key: "sdlc", label: "SDLC", to: "/sdlc", icon: "sdlc" },
+  { key: "tuning", label: "Tuning", to: "/tuning", icon: "tuning" },
   { key: "readiness", label: "Readiness", to: "/readiness", icon: "readiness" },
   { key: "runner", label: "Runner & policy", to: "/runner", icon: "runner" },
 ]

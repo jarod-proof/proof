@@ -2,6 +2,7 @@
 // A change to a number or a glob here is a change to what the agent may do without a founder: each
 // is written out a second time in decisions.test.ts, so it needs a deliberate second edit.
 import { SIGNAL_SOURCES } from "../work/machine"
+import type { GuardrailId } from "./guardrails"
 import type { ReadinessCheckId } from "./types"
 
 /** Freezes an object, its arrays and everything under them, so no caller can rewrite a limit. */
@@ -52,6 +53,18 @@ export const ATTEMPT_BOUNDS = deepFreeze({
   turnLimit: [1, 200],
   timeoutMinutes: [1, 120],
 } as const)
+/**
+ * Inclusive [min, max] of a guardrail's `limit`, per id: a percent for three of them, minutes for
+ * failedRecovery and a ratio for attemptsPerFix. Not whole numbers: attemptsPerFix defaults to 1.5.
+ */
+export const GUARDRAIL_LIMIT_BOUNDS: Readonly<Record<GuardrailId, readonly [number, number]>> =
+  deepFreeze({
+    changeFailRate: [0, 100],
+    reworkRate: [0, 100],
+    failedRecovery: [0, 10080],
+    attemptsPerFix: [0, 10],
+    stillResolved24h: [0, 100],
+  } as const)
 export const HEADROOM_RESERVE_BOUNDS = deepFreeze([0, 90] as const)
 export const MAX_DIFF_LINES_BOUNDS = deepFreeze([1, 400] as const)
 export const DEFAULT_AFTER_MINUTES_BOUNDS = deepFreeze([5, 240] as const)
@@ -139,3 +152,24 @@ export const JOURNEY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/
 export function levelIndex(level: unknown): number {
   return LEVELS.findIndex((l) => l === level)
 }
+
+/**
+ * The only paths a system save (the tuning sweep's) may narrow or restore, matched exactly:
+ * `autonomy.<class>` for the four classes with a ladder, the four attempt limits, the headroom
+ * reserve and the auto-merge diff size. Not notifications, tiers, flags, guardrails or sandbox
+ * tools, and not `autonomy.manual` or `autonomy.readiness_setup`.
+ */
+export const SYSTEM_SAVE_PATHS: readonly string[] = deepFreeze([
+  "autonomy.github_issue",
+  "autonomy.ci_failure",
+  "autonomy.sentry",
+  "autonomy.posthog",
+  "attempts.perItem",
+  "attempts.perDay",
+  "attempts.turnLimit",
+  "attempts.timeoutMinutes",
+  "headroomReservePercent",
+  "autoMerge.maxDiffLines",
+])
+/** A system save names at most this many paths (an experiment holds 1-3). */
+export const SYSTEM_SAVE_MAX_PATHS = 3

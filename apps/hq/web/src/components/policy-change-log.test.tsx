@@ -4,6 +4,7 @@ import { render, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 
 import type { PolicyChangeView } from "../api/schemas"
+import { renderInRouter } from "../test/render"
 import { PolicyChangeLog } from "./policy-change-log"
 
 const NOW = "2026-11-29T12:00:00.000Z"
@@ -105,5 +106,47 @@ describe("PolicyChangeLog", () => {
     expect(within(view.container).getAllByRole("listitem")[0]?.className).toContain("wrap-anywhere")
     expect(view.container.querySelector("[style]")).toBeNull()
     await expectNoA11yViolations(view.container.innerHTML)
+  })
+})
+
+describe("PolicyChangeLog with experimentByVersion", () => {
+  const experiments = { 4: { number: 7, title: "Fewer attempts a day", status: "running" } }
+
+  it("PolicyChangeLog renders an experiment link when experimentByVersion has the version, and its Phase 5 tests pass unchanged", async () => {
+    const view = await renderInRouter(
+      <PolicyChangeLog
+        now={NOW}
+        changes={[entry({ version: 4 }), entry({ version: 3 })]}
+        experimentByVersion={experiments}
+      />,
+    )
+    const items = view.getAllByRole("listitem").filter((li) => li.querySelector("h3"))
+    const link = within(items[0] as HTMLElement).getByRole("link", {
+      name: "Experiment #7: Fewer attempts a day",
+    })
+    expect(link.getAttribute("href")).toBe("/app/tuning")
+    expect(items[0]?.textContent).toContain("(running)")
+    // A version the map lacks has no link, and the rest of the entry is the Phase 5 one.
+    expect(within(items[1] as HTMLElement).queryByRole("link")).toBeNull()
+    expect(items[0]?.textContent).toContain("attempts.perDay: 40 -> 30")
+    await expectNoA11yViolations(view.container.innerHTML)
+  })
+
+  it("an experiment title is text, never markup", async () => {
+    const hostile = '<img src=x onerror="alert(1)">'
+    const view = await renderInRouter(
+      <PolicyChangeLog
+        now={NOW}
+        changes={[entry()]}
+        experimentByVersion={{ 4: { number: 1, title: hostile, status: "kept" } }}
+      />,
+    )
+    expect(view.container.querySelector("img")).toBeNull()
+    expect(view.container.textContent).toContain(hostile)
+  })
+
+  it("without the prop the log is exactly Phase 5's: no link at all", () => {
+    const view = render(<PolicyChangeLog changes={[entry()]} now={NOW} />)
+    expect(view.queryByRole("link")).toBeNull()
   })
 })

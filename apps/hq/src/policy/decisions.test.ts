@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest"
 import {
   ATTEMPT_BOUNDS,
   ATTESTATION_DAYS,
+  GUARDRAIL_LIMIT_BOUNDS,
   HARD_CEILING,
   KNOWN_SANDBOX_TOOLS,
   LEVELS,
@@ -21,6 +22,8 @@ import {
   PUSH_REFUSED_GLOBS,
   SECRET_BEARING_GLOBS,
   SIGNAL_CLASSES,
+  SYSTEM_SAVE_MAX_PATHS,
+  SYSTEM_SAVE_PATHS,
   TIER_IDS,
 } from "./constants"
 import { DEFAULT_POLICY } from "./defaults"
@@ -188,11 +191,51 @@ describe("the pinned limits", () => {
       turnLimit: [1, 200],
       timeoutMinutes: [1, 120],
     })
+    expect(GUARDRAIL_LIMIT_BOUNDS).toStrictEqual({
+      changeFailRate: [0, 100],
+      reworkRate: [0, 100],
+      failedRecovery: [0, 10080],
+      attemptsPerFix: [0, 10],
+      stillResolved24h: [0, 100],
+    })
     expect(ATTESTATION_DAYS).toBe(30)
     expect(PROBE_FRESH_DAYS).toBe(7)
     expect(MAX_POLICY_DISPATCH_PER_RUN).toBe(3)
     expect(MAX_NOTE_CHARS).toBe(500)
     expect([...PARTIAL_ONLY_CHECKS]).toEqual(["feature_flags", "seeded_data", "source_maps"])
+  })
+
+  it("the paths a system save may name are exactly the plan's candidate paths, and no more", () => {
+    // Phase 7 plan, I27 EXPERIMENT_PATHS_RULE: autonomy.<LADDER_CLASS> (github_issue, ci_failure,
+    // sentry, posthog) | attempts.{perItem,perDay,turnLimit,timeoutMinutes} | headroomReservePercent
+    // | autoMerge.maxDiffLines. Task 7's isCandidatePath must accept exactly these.
+    expect([...SYSTEM_SAVE_PATHS].sort()).toEqual(
+      [
+        "autonomy.github_issue",
+        "autonomy.ci_failure",
+        "autonomy.sentry",
+        "autonomy.posthog",
+        "attempts.perItem",
+        "attempts.perDay",
+        "attempts.turnLimit",
+        "attempts.timeoutMinutes",
+        "headroomReservePercent",
+        "autoMerge.maxDiffLines",
+      ].sort(),
+    )
+    for (const path of [
+      "autonomy.manual",
+      "autonomy.readiness_setup",
+      "notifications.everything_else",
+      "guardrails.changeFailRate.limit",
+      "tiers.tier1.paths",
+      "flags.autoDispatch",
+      "sandboxTools",
+    ]) {
+      expect(SYSTEM_SAVE_PATHS.includes(path), path).toBe(false)
+    }
+    expect(Object.isFrozen(SYSTEM_SAVE_PATHS)).toBe(true)
+    expect(SYSTEM_SAVE_MAX_PATHS).toBe(3)
   })
 
   it("NEVER_AUTO_MERGE_GLOBS is exactly these 22, in this order (founders may only add)", () => {
@@ -292,6 +335,13 @@ describe("DEFAULT_POLICY", () => {
         "Sentry MCP, read only",
         "PostHog MCP, read only",
       ],
+      guardrails: {
+        changeFailRate: { kind: "guardrail", direction: "max", limit: 10 },
+        reworkRate: { kind: "guardrail", direction: "max", limit: 10 },
+        failedRecovery: { kind: "target", direction: "max", limit: 15 },
+        attemptsPerFix: { kind: "target", direction: "max", limit: 1.5 },
+        stillResolved24h: { kind: "guardrail", direction: "min", limit: 85 },
+      },
     })
   })
 
@@ -314,6 +364,8 @@ describe("DEFAULT_POLICY", () => {
     expect(Object.isFrozen(DEFAULT_POLICY)).toBe(true)
     expect(Object.isFrozen(DEFAULT_POLICY.autonomy)).toBe(true)
     expect(Object.isFrozen(DEFAULT_POLICY.sandboxTools)).toBe(true)
+    expect(Object.isFrozen(DEFAULT_POLICY.guardrails)).toBe(true)
+    expect(Object.isFrozen(DEFAULT_POLICY.guardrails.changeFailRate)).toBe(true)
     expect(Object.isFrozen(DEFAULT_POLICY.tiers.tier2.journeys)).toBe(true)
     expect(validatePolicy(DEFAULT_POLICY, { decisions: FOUNDER_DECISIONS, unlocks: null }).ok).toBe(
       true,
@@ -332,7 +384,7 @@ describe("the engine is pure", () => {
   const sources = readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
   const ALLOWED_PACKAGES = new Set(["zod", "@proof/errors"])
 
-  it("has the ten modules of the task", () => {
+  it("has the ten modules of the task and Phase 7's two (guardrails, widening)", () => {
     expect(sources.sort()).toEqual(
       [
         "constants.ts",
@@ -341,10 +393,12 @@ describe("the engine is pure", () => {
         "evaluate.ts",
         "founder-decisions.ts",
         "glob.ts",
+        "guardrails.ts",
         "readiness.ts",
         "tiers.ts",
         "types.ts",
         "validate.ts",
+        "widening.ts",
       ].sort(),
     )
   })

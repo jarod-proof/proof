@@ -1161,6 +1161,7 @@ describe("the intent operations (real Postgres via PGlite)", () => {
             "autonomy",
             "intent",
             "designs",
+            "tuning",
           ].sort(),
         )
         expect(body.autonomy).toEqual({ paused: false })

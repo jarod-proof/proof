@@ -21,7 +21,9 @@ export function statusOperations({ db, now }: HqDeps) {
       "says how refinement requests are picked up. designs.waitingForYou counts the designs with a " +
       "version in review that a founder can act on: a design whose newest version was merged " +
       "without acceptance is left out unless a thread waits for a founder (a design with no pull " +
-      "request, a closed one or a moved version still counts). hq has no runner heartbeat or " +
+      "request, a closed one or a moved version still counts). tuning.waitingForYou counts the " +
+      "experiments waiting for a founder or whose revert failed plus the pending promotions (0 " +
+      "before hq's tuning tables exist). hq has no runner heartbeat or " +
       "slots, so nothing here says a runner is online, busy or stuck. A box run never reports " +
       "an end: its lastOutcome is always null.",
     permissions: { hq_run: ["read"], hq_proposal: ["read"], hq_spend: ["read"] },
@@ -85,6 +87,18 @@ export function statusOperations({ db, now }: HqDeps) {
             ),
         })
         .describe("Designs; get_design says what each one waits for"),
+      tuning: z
+        .object({
+          waitingForYou: z
+            .number()
+            .int()
+            .nonnegative()
+            .describe(
+              "Experiments waiting for a founder or whose revert failed, plus pending promotions " +
+                "(earned autonomy a founder has not decided). 0 before hq's tuning tables exist",
+            ),
+        })
+        .describe("Tuning; get_tuning says what each one is"),
     }),
     hints: { readOnly: true, idempotent: true },
     examples: [{ input: {} }],
@@ -104,6 +118,7 @@ export function statusOperations({ db, now }: HqDeps) {
         autonomy: status.autonomy,
         intent: status.intent,
         designs: status.designs,
+        tuning: status.tuning,
       }
     },
   })

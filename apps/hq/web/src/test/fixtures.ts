@@ -1,3 +1,9 @@
+import { computeSdlc } from "../../../src/metrics/compute"
+import type { MetricId, SdlcRange } from "../../../src/metrics/constants"
+import { sdlcFixture as metricsFixture } from "../../../src/metrics/fixture"
+import { rangeBounds } from "../../../src/metrics/range"
+import type { SdlcFacts } from "../../../src/metrics/types"
+import { DEFAULT_GUARDRAILS } from "../../../src/policy/guardrails"
 import type {
   AttemptView,
   AutonomyPolicyView,
@@ -15,7 +21,14 @@ import type {
   QuestionView,
   ReadinessView,
   RepoReadinessView,
+  SdlcView,
+  MetricValue,
   SpecDetail,
+  ExperimentView,
+  LadderEntryView,
+  PolicyChangeView,
+  TunerProposalView,
+  TuningView,
   UnlockView,
   WorkBoard,
   WorkItemDetail,
@@ -66,6 +79,7 @@ export function factoryStatusFixture(overrides: Partial<FactoryStatus> = {}): Fa
     autonomy: { paused: false },
     intent: { activeGoals: 0, specsAwaitingItems: 0, pickup: "ask" },
     designs: { waitingForYou: 0 },
+    tuning: { waitingForYou: 0 },
     ...overrides,
   }
 }
@@ -916,6 +930,13 @@ export function autonomyPolicyFixture(
         "Sentry MCP, read only",
         "PostHog MCP, read only",
       ],
+      guardrails: {
+        changeFailRate: { kind: "guardrail", direction: "max", limit: 10 },
+        reworkRate: { kind: "guardrail", direction: "max", limit: 10 },
+        failedRecovery: { kind: "target", direction: "max", limit: 15 },
+        attemptsPerFix: { kind: "target", direction: "max", limit: 1.5 },
+        stillResolved24h: { kind: "guardrail", direction: "min", limit: 85 },
+      },
     },
     updatedAt: null,
     updatedBy: null,
@@ -1774,5 +1795,312 @@ export function mockDesignFilesFixture(): Record<string, Record<number, string |
     [MOCK_DESIGN_IDS.checkout]: { 1: CHECKOUT_SVG },
     [MOCK_DESIGN_IDS.billing]: {},
     [MOCK_DESIGN_IDS.empty]: { 1: EMPTY_STATES_MD },
+  }
+}
+
+// get_sdlc. `sdlcFixture(range)` is what hq answers for the metrics fixture's six items (the facts
+// of metrics/fixture.ts, selected for a range as the loader does, over the default guardrails and
+// no goals): the contract test holds it equal to the real body, value for value. Nothing here is a
+// number from the mock.
+
+/** The facts of one period as `loadFacts` selects them: items created in it or with an event in it. */
+function factsOf(
+  facts: SdlcFacts,
+  window: { from: Date; to: Date },
+  goals: SdlcFacts["goals"] = [],
+): SdlcFacts {
+  const inWindow = (d: Date) => d >= window.from && d < window.to
+  const ids = new Set(
+    facts.items
+      .filter(
+        (i) =>
+          inWindow(i.createdAt) || facts.events.some((e) => e.itemId === i.id && inWindow(e.at)),
+      )
+      .filter((i) => i.createdAt < window.to)
+      .map((i) => i.id),
+  )
+  return {
+    items: facts.items.filter((i) => ids.has(i.id)),
+    events: facts.events.filter((e) => ids.has(e.itemId) && e.at < window.to),
+    attempts: facts.attempts.filter(
+      (a) => ids.has(a.itemId) && (a.startedAt ?? a.finishedAt ?? window.from) < window.to,
+    ),
+    goals,
+    connected: facts.connected,
+  }
+}
+
+/** The one active goal of the fixture: what the contract test creates as real rows. */
+export const SDLC_GOAL = {
+  name: "Onboarding activation",
+  label: "Activation within 7 days",
+  unit: "%",
+  baseline: 38,
+  target: 50,
+  current: 41,
+}
+
+/** The goal as `list_goals` serves it; `id` is the real row's in the contract test. */
+function sdlcGoalFixture(id: string): GoalView {
+  return {
+    id,
+    name: SDLC_GOAL.name,
+    metric: {
+      label: SDLC_GOAL.label,
+      unit: SDLC_GOAL.unit,
+      baseline: SDLC_GOAL.baseline,
+      target: SDLC_GOAL.target,
+      source: "founder",
+      current: SDLC_GOAL.current,
+      currentAt: "2026-11-17T12:00:00.000Z",
+    },
+    state: "active",
+    progressPct: 25,
+    specs: [],
+    items: { linked: 0, done: 0, inFlight: 0 },
+    createdAt: "2026-11-17T12:00:00.000Z",
+    updatedAt: "2026-11-17T12:00:00.000Z",
+  }
+}
+
+export function sdlcFixture(range: SdlcRange = "7d", goalId = "goal-1"): SdlcView {
+  const { facts, now } = metricsFixture()
+  const bounds = rangeBounds(range, now)
+  return computeSdlc(factsOf(facts, bounds, [sdlcGoalFixture(goalId)]), {
+    range,
+    now,
+    guardrails: DEFAULT_GUARDRAILS,
+    prevFacts: factsOf(facts, { from: bounds.prevFrom, to: bounds.prevTo }),
+  })
+}
+
+/** The state the fake starts with: the fixture for each of the three ranges. */
+export function sdlcByRangeFixture(): Record<SdlcRange, SdlcView> {
+  return { "24h": sdlcFixture("24h"), "7d": sdlcFixture("7d"), "30d": sdlcFixture("30d") }
+}
+
+/** One tile of the 7 day fixture by id, with the given fields replaced. */
+export function sdlcTileFixture(id: MetricId, over: Partial<MetricValue> = {}): MetricValue {
+  const tile = sdlcFixture("7d")
+    .groups.flatMap((g) => g.tiles)
+    .find((t) => t.id === id)
+  if (!tile) throw new Error(`the fixture has no tile ${id}`)
+  return { ...tile, ...over }
+}
+
+/** A view with some tiles replaced (fields merged into the tile of that id). */
+export function sdlcWithTiles(
+  view: SdlcView,
+  patches: Partial<Record<MetricId, Partial<MetricValue>>>,
+): SdlcView {
+  return {
+    ...view,
+    groups: view.groups.map((g) => ({
+      ...g,
+      tiles: g.tiles.map((t) => ({ ...t, ...patches[t.id] })),
+    })),
+  }
+}
+
+/** A range with nothing in it: no items, so every tile is no data and Deploy is not connected. */
+export function emptySdlcFixture(range: SdlcRange = "7d"): SdlcView {
+  const { now } = metricsFixture()
+  return computeSdlc(
+    { items: [], events: [], attempts: [], goals: [], connected: metricsFixture().facts.connected },
+    {
+      range,
+      now,
+      guardrails: DEFAULT_GUARDRAILS,
+      prevFacts: {
+        items: [],
+        events: [],
+        attempts: [],
+        goals: [],
+        connected: metricsFixture().facts.connected,
+      },
+    },
+  )
+}
+
+// ---- Tuning (Phase 7) ----------------------------------------------------------------------------
+
+const LADDER_RULE_OBSERVE =
+  "Open PR after 10 correct detections in a row: a fix attempt, never stopped"
+
+function ladderRow(
+  cls: LadderEntryView["cls"],
+  over: Partial<LadderEntryView> = {},
+): LadderEntryView {
+  const connected = cls === "github_issue" || cls === "ci_failure"
+  return {
+    cls,
+    label:
+      { github_issue: "GitHub issues", ci_failure: "CI failures", sentry: "Sentry" }[
+        cls as "github_issue" | "ci_failure" | "sentry"
+      ] ?? "PostHog",
+    connected,
+    level: "observe",
+    nextLevel: "open_pr",
+    rule: LADDER_RULE_OBSERVE,
+    progress: { have: 0, need: 10, label: connected ? "0 of 10" : "Not connected" },
+    eligible: false,
+    blockedBy: null,
+    demotionDue: false,
+    anchorItemId: null,
+    counted: [],
+    enforced: false,
+    ...over,
+  }
+}
+
+/** A fresh hq's get_tuning (the contract test compares it value for value): nothing yet, Observe everywhere. */
+export function emptyTuningFixture(): TuningView {
+  return {
+    now: WORK_NOW,
+    experiments: [],
+    proposals: [],
+    ladder: (["github_issue", "ci_failure", "sentry", "posthog"] as const).map((c) => ladderRow(c)),
+    changeLog: [],
+    guardrails: structuredClone(DEFAULT_GUARDRAILS) as TuningView["guardrails"],
+    experimentPaths: ["attempts.perItem", "attempts.perDay"],
+  }
+}
+
+/** A running experiment, 9 of 15 items in: attempts per day 40 to 20 (the mock's progress bar). */
+export function experimentFixture(over: Partial<ExperimentView> = {}): ExperimentView {
+  return {
+    id: "exp-1",
+    number: 1,
+    title: "Fewer attempts a day",
+    hypothesis: "A tighter daily cap loses no merged work",
+    status: "running",
+    label: "Running",
+    tone: "ok",
+    changeText: "attempts.perDay 40 to 20",
+    scopeText: "Every class",
+    progress: { done: 9, of: 15, pct: 60, label: "9 of 15 items" },
+    sofar: "changeFailRate 4.2 against a baseline of 5",
+    guardrails: [
+      { id: "changeFailRate", text: "Change failure rate under 10%", state: "within" },
+      { id: "stillResolved24h", text: "Still resolved after 24 h over 85%", state: "no_data" },
+    ],
+    widening: false,
+    decision: null,
+    startedAt: "2026-11-15T09:00:00.000Z",
+    awaitingFounder: false,
+    expiresAt: null,
+    ...over,
+  }
+}
+
+/** A pending proposal: by default the tuner's rule R1, an experiment on the attempts per item. */
+export function proposalViewFixture(over: Partial<TunerProposalView> = {}): TunerProposalView {
+  return {
+    id: "proposal-exp-1",
+    kind: "experiment",
+    source: "tuner",
+    title: "Allow 2 attempts per item instead of 3",
+    evidence: "0 of 12 approved items needed a third attempt",
+    risk: "Narrowing: an item that would have needed another attempt stops sooner and waits for a founder.",
+    changes: [{ path: "attempts.perItem", before: 3, after: 2 }],
+    createdAt: "2026-11-16T07:00:00.000Z",
+    ...over,
+  }
+}
+
+/** The promotion the ladder earned: GitHub issues from Observe to Open PR. */
+export function promotionProposalFixture(over: Partial<TunerProposalView> = {}): TunerProposalView {
+  return proposalViewFixture({
+    id: "proposal-promo-1",
+    kind: "promotion",
+    source: "earned_autonomy",
+    title: "Promote GitHub issues to Open PR",
+    evidence: `${LADDER_RULE_OBSERVE}. Counted: FAC-1, FAC-2, FAC-3, FAC-4, FAC-5, FAC-6, FAC-7, FAC-8, FAC-9, FAC-10`,
+    risk: "Widening: this class may open pull requests. A founder still starts every attempt and approves every merge.",
+    changes: [{ path: "autonomy.github_issue", before: "observe", after: "open_pr" }],
+    createdAt: "2026-11-16T07:00:00.000Z",
+    ...over,
+  })
+}
+
+/**
+ * The Tuning screen's world: one running experiment, two proposals, the ladder with GitHub issues
+ * eligible and a change log naming the experiment. Pair it with `tuningWorldFixture()`, which makes
+ * the autonomy policy hold what the experiment saved.
+ */
+export function tuningFixture(): TuningView {
+  const experiment = experimentFixture()
+  return {
+    ...emptyTuningFixture(),
+    experiments: [experiment],
+    proposals: [promotionProposalFixture(), proposalViewFixture()],
+    ladder: [
+      ladderRow("github_issue", {
+        progress: { have: 10, need: 10, label: "10 of 10" },
+        eligible: true,
+        anchorItemId: "item-10",
+        counted: Array.from({ length: 10 }, (_, i) => ({
+          displayId: `FAC-${i + 1}`,
+          prNumber: null,
+        })),
+      }),
+      ladderRow("ci_failure", { progress: { have: 4, need: 10, label: "4 of 10" } }),
+      ladderRow("sentry"),
+      ladderRow("posthog"),
+    ],
+    changeLog: [
+      {
+        version: 1,
+        at: experiment.startedAt,
+        by: "user-1",
+        note: `Experiment #${experiment.number}: ${experiment.title}`,
+        changes: [{ path: "attempts.perDay", before: 40, after: 20 }],
+        experiment: {
+          id: experiment.id,
+          number: experiment.number,
+          title: experiment.title,
+          status: experiment.status,
+        },
+      },
+    ],
+  }
+}
+
+/** The changes the fake saved for `tuningFixture()`'s experiment, and the policy log that holds them. */
+export function tuningWorldFixture(): {
+  tuning: TuningView
+  tuningExperiments: Record<
+    string,
+    {
+      changes: { path: string; before: unknown; after: unknown }[]
+      appliedVersion: number | null
+      endedVersion: number | null
+    }
+  >
+  autonomy: AutonomyPolicyView
+  policyChanges: PolicyChangeView[]
+  tuningNextNumber: number
+} {
+  const tuning = tuningFixture()
+  const autonomy = autonomyPolicyFixture()
+  autonomy.version = 1
+  autonomy.policy = {
+    ...autonomy.policy,
+    attempts: { ...autonomy.policy.attempts, perDay: 20 },
+  }
+  autonomy.updatedAt = "2026-11-15T09:00:00.000Z"
+  autonomy.updatedBy = "user-1"
+  return {
+    tuning,
+    tuningExperiments: {
+      "exp-1": {
+        changes: [{ path: "attempts.perDay", before: 40, after: 20 }],
+        appliedVersion: 1,
+        endedVersion: null,
+      },
+    },
+    autonomy,
+    policyChanges: tuning.changeLog.map(({ experiment: _experiment, ...entry }) => entry),
+    tuningNextNumber: 2,
   }
 }
