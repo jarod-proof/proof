@@ -30,29 +30,32 @@ import { workRepoOf } from "./work-repo"
 // in one run (two targets, or a retry) is refused by `claimRun` below, before it writes anything.
 //
 // SIGN-INS. hq limits sign-ins to 5 per minute and counts the ones that succeed too (HTTP 429
-// with `x-retry-after`). One run of the seventeen journeys makes these, in any order:
+// with `x-retry-after`). One run of the twenty journeys makes these, in any order:
 //   founderClient()                       1  memoised for the worker (see there): brain, proposals,
 //                                            slack, spend, app-approvals, app-digest, app-runner,
 //                                            the three work journeys, the three autonomy and
-//                                            readiness journeys and the two intent and design
-//                                            journeys all share it
+//                                            readiness journeys, the two intent and design
+//                                            journeys and the three tuning journeys all share it
 //   app-shell (the app's sign-in form)    2  one wrong password, one right
 //   proposals (browser, /admin/login)     1
 //   app-approvals, app-digest, app-runner,
 //   work-pipeline, work-decisions,
 //   work-reopen, autonomy-policy,
 //   autonomy-pause, readiness, intent-goal-items,
-//   design-comment-accept                 0  each starts from the founder's session cookie in the
+//   design-comment-accept,
+//   tuning-sdlc-metrics,
+//   tuning-guardrail-revert,
+//   tuning-widening-needs-founder         0  each starts from the founder's session cookie in the
 //                                            browser (openAppAsFounder), which founderClient holds
 //   review                                0
-// That is 4, under the limit of 5, so a run does not have to wait (the eight journeys of Phases 4,
-// 5 and 6 add none: they run as the agent's key, which signs nothing in, and as that one founder
+// That is 4, under the limit of 5, so a run does not have to wait (the eleven journeys of Phases 4,
+// 5, 6 and 7 add none: they run as the agent's key, which signs nothing in, and as that one founder
 // session). Two runs less than a minute apart add up. If a browser did not accept the injected
-// cookie, openAppAsFounder falls back to signInThroughApp in each of the eleven app journeys: up to
-// 33 more submits (11 journeys, 3 tries each), usually 11, and the run is then slower. signInFounder and
+// cookie, openAppAsFounder falls back to signInThroughApp in each of the fourteen app journeys: up to
+// 42 more submits (14 journeys, 3 tries each), usually 14, and the run is then slower. signInFounder and
 // signInThroughApp wait out a 429 for the time hq names; the proposals journey's /admin/login
 // sign-in (Phase 1, unchanged) does NOT, so a run that exceeds the limit can still fail there, and
-// which journey meets the 429 first is the runner's order, not fixed. The eleven app journeys never
+// which journey meets the 429 first is the runner's order, not fixed. The fourteen app journeys never
 // sign out: their cookie is the session founderClient keeps; only app-shell (which signs in for
 // itself) signs out.
 //
@@ -94,6 +97,24 @@ import { workRepoOf } from "./work-repo"
 //              (the app's form has no repository field and sends the board's first one, which a
 //              journey cannot control), and the fake designer refuses to write unless it begins
 //              with acceptance/.
+//
+// WHAT THE PHASE 7 JOURNEYS SPEND AND CHANGE:
+//   attempts   tuning-sdlc-metrics makes 5 (two items, the second with a second fix),
+//              tuning-guardrail-revert 6 (three items) and tuning-widening-needs-founder 2: 13 more
+//              than the 10 above. tuning-guardrail-revert makes its 6 while the experiment holds
+//              attempts per day at half (20 of 40): hq refuses a start past the cap, so the day's
+//              count plus 6 must not pass 20. A re-run on the same UTC day is refused once the
+//              day's count is above 14. No operation of hq reports the day's count, so the
+//              journey cannot check it first: a refused start names hq's own reason, and the
+//              count is checked by hand before a run.
+//   policy     the two experiment journeys save attempts per day: the guardrail one twice (the
+//              founder's start, then the sweep's put-back as `system:tuning`), the widening one
+//              twice (the founder's start; a keep saves nothing; then `restorePolicy` puts the
+//              kept value back). `restorePolicy` writes only when the value moved. Every run ends
+//              with no live experiment, so a re-run is not blocked by the path lock or the open
+//              count.
+//   sweep      the experiment sweep is global: a journey can find its experiment already decided by
+//              the deployed schedule, and asserts the end state rather than who got there first.
 //
 //   FACTORY_ACCEPTANCE=1   the switch: without it the journeys skip, so a plain `pnpm e2e` never
 //                          touches a real org (they spend, grant and open pull requests)
@@ -1846,4 +1867,276 @@ export async function endDesign(
     }
   }
   await endWork(founder, [], endingFirst(journeyError, problems, "a design"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Phase 7 journeys (tuning-sdlc-metrics, tuning-guardrail-revert, tuning-widening-needs-
+// founder): the SDLC screen, and experiments on the Tuning and Approvals screens.
+// ---------------------------------------------------------------------------------------------
+
+/** A range of the SDLC screen. */
+export type SdlcRangeName = "24h" | "7d" | "30d"
+
+/** One metric tile as `get_sdlc` says it (the fields the journeys read). */
+export interface SdlcTileFacts {
+  id: string
+  label: string
+  state: "value" | "no_data" | "not_connected"
+  value: number | null
+  unit: string
+  n: number | null
+  lowSample: boolean
+}
+
+/** What `get_sdlc` says (the fields the journeys read). */
+export interface SdlcFacts {
+  range: SdlcRangeName
+  groups: { id: string; title: string; tiles: SdlcTileFacts[] }[]
+  series: { start: string; label: string; count: number }[]
+  sources: { source: string; connected: boolean; items: number | null }[]
+}
+
+/** `get_sdlc` for a range, as a caller that may read sees it: 200 or an error naming why. */
+export async function sdlcOf(
+  reader: { get: (path: string) => Promise<Reply> },
+  range: SdlcRangeName,
+): Promise<SdlcFacts> {
+  const reply = await reader.get(`/v1/sdlc?range=${range}`)
+  if (reply.status !== 200)
+    throw new Error(`reading the SDLC view: hq answered ${replyText(reply)}`)
+  return reply.json as unknown as SdlcFacts
+}
+
+/** One metric of an SDLC read, by id: it fails naming the id when hq has no such tile. */
+export function tileOf(view: SdlcFacts, id: string): SdlcTileFacts {
+  const tile = view.groups.flatMap((group) => group.tiles).find((candidate) => candidate.id === id)
+  if (!tile) throw new Error(`the SDLC view has no ${id} tile`)
+  return tile
+}
+
+/** One experiment as `get_tuning` says it (the fields the journeys read). */
+export interface ExperimentFacts {
+  id: string
+  number: number
+  title: string
+  status: string
+  decision: string | null
+  widening: boolean
+  changeText: string
+  expiresAt: string | null
+  guardrails: { id: string; text: string; state: "within" | "watch" | "breached" | "no_data" }[]
+}
+
+/** The experiments of `get_tuning` (newest first, at most 100) and its guardrail limits. */
+export interface TuningFacts {
+  experiments: ExperimentFacts[]
+  guardrails: Record<string, { kind: string; direction: string; limit: number }>
+}
+
+/** `get_tuning` as a caller that may read sees it: 200 or an error naming why. */
+export async function tuningOf(reader: {
+  get: (path: string) => Promise<Reply>
+}): Promise<TuningFacts> {
+  const reply = await reader.get("/v1/tuning")
+  if (reply.status !== 200) throw new Error(`reading tuning: hq answered ${replyText(reply)}`)
+  return reply.json as unknown as TuningFacts
+}
+
+/** The experiment with this title (the run's own: the title carries its tag), or a failure naming it. */
+export async function experimentByTitle(
+  reader: { get: (path: string) => Promise<Reply> },
+  title: string,
+): Promise<ExperimentFacts> {
+  const found = (await tuningOf(reader)).experiments.filter((e) => e.title === title)
+  if (found.length !== 1) {
+    throw new Error(`hq lists ${found.length} experiments titled ${JSON.stringify(title)}, not 1`)
+  }
+  return found[0] as ExperimentFacts
+}
+
+/**
+ * The title prefixes of the experiment journeys. Either journey's leftover trial holds the
+ * `attempts.perDay` lock, so each journey reverts both before it reads the value it will restore.
+ */
+export const EXPERIMENT_PREFIXES: readonly string[] = [
+  "Acceptance guardrail ",
+  "Acceptance widening ",
+]
+
+/** The statuses in which an experiment holds its settings (the path lock and the open count). */
+export const LIVE_EXPERIMENT = ["running", "awaiting_founder", "revert_failed"]
+
+/**
+ * `n` work items taken through to a merged pull request (`fakeAgent`: signal, investigation, fix
+ * with an approving reviewer, then the pull request recorded `merged`), so each is in Deploy. The
+ * items are named `Acceptance tuning <repo's name> <i>` and live on the run's synthetic repository.
+ * They are in `agent.touched`, for `endWork`. Two attempts each.
+ */
+export async function seedMergedItems(
+  agent: ReturnType<typeof fakeAgent>,
+  n: number,
+  repo: string = workRepo(),
+): Promise<FakeWork[]> {
+  const name = repo.slice(repo.indexOf("/") + 1)
+  const works: FakeWork[] = []
+  for (let i = 1; i <= n; i++) {
+    const work = await agent.toReview({ repo, issue: i, title: `Acceptance tuning ${name} ${i}` })
+    await agent.merge(work)
+    works.push(work)
+  }
+  return works
+}
+
+/** What `run_experiment_sweep` answers. */
+export interface SweepFacts {
+  evaluated: number
+  reverted: string[]
+  kept: string[]
+  awaitingFounder: string[]
+  superseded: string[]
+  revertFailed: string[]
+  demoted: string[]
+}
+
+/** `run_experiment_sweep` as the agent's key: 200 and the lists, or a failure naming the status. */
+export async function sweep(agent: AgentApi): Promise<SweepFacts> {
+  const reply = await agent.post("/v1/experiments/sweep", {})
+  if (reply.status !== 200) throw new Error(`the experiment sweep: hq answered ${replyText(reply)}`)
+  return reply.json as unknown as SweepFacts
+}
+
+const leafOf = (root: unknown, path: string): unknown =>
+  path
+    .split(".")
+    .reduce<unknown>(
+      (at, key) =>
+        at !== null && typeof at === "object" ? (at as Record<string, unknown>)[key] : undefined,
+      root,
+    )
+
+/**
+ * Cleanup for an experiment journey: saves `path` back to `value` as the founder (the policy's own
+ * validation judges it like any save), but only when it moved: hq refuses an unchanged save with
+ * BAD_REQUEST. It reads the stored version and uses it as `baseVersion`, so a co-founder's save in
+ * the same instant answers CONFLICT and nothing is written over it. Throws on any refusal.
+ */
+export async function restorePolicy(
+  founder: Pick<FounderClient, "get" | "post">,
+  path: string,
+  value: number | string,
+  note = `acceptance: ${path} back to ${value}`,
+): Promise<void> {
+  const stored = await autonomyOf(founder)
+  if (leafOf(stored.policy, path) === value) return
+  const policy = structuredClone(stored.policy) as Record<string, unknown>
+  const keys = path.split(".")
+  const last = keys.pop() as string
+  const parent = keys.reduce<unknown>(
+    (at, key) => (at as Record<string, unknown>)[key],
+    policy,
+  ) as Record<string, unknown>
+  parent[last] = value
+  const saved = await founder.post("/v1/autonomy/policy", {
+    baseVersion: stored.version,
+    policy,
+    note,
+  })
+  if (saved.status !== 200) {
+    throw new Error(`restoring ${path} to ${value}: hq answered ${replyText(saved)}`)
+  }
+}
+
+/**
+ * Reverts every live experiment whose title starts with one of `prefixes`, as the founder, and
+ * returns what went wrong (empty when nothing did). A journey calls it at its start, before it
+ * reads the value it will restore (an earlier run that died leaves its trial holding the path),
+ * and at its end.
+ */
+export async function revertLiveExperiments(
+  founder: Pick<FounderClient, "get" | "post">,
+  prefixes: string | readonly string[],
+): Promise<string[]> {
+  const wanted = typeof prefixes === "string" ? [prefixes] : prefixes
+  const problems: string[] = []
+  for (const e of (await tuningOf(founder)).experiments) {
+    if (!wanted.some((prefix) => e.title.startsWith(prefix))) continue
+    if (!LIVE_EXPERIMENT.includes(e.status)) continue
+    const reverted = await founder.post(`/v1/experiments/${e.id}/decision`, { decision: "revert" })
+    if (reverted.status !== 200) {
+      problems.push(`reverting experiment ${e.id} (${e.status}) answered ${replyText(reverted)}`)
+    }
+  }
+  return problems
+}
+
+/**
+ * Ends an experiment journey: reverts the run's live experiments (titles starting with `prefix`),
+ * puts `path` back to `value` if it moved, then stops the items (`endWork`) and raises what went
+ * wrong with the journey's own error first. Each step is tried on its own. Call it after the
+ * journey's own try/catch, never from a `finally`.
+ */
+export async function endTuning(
+  founder: Pick<FounderClient, "get" | "post">,
+  run: { prefix: string | readonly string[]; path: string; value: number | string },
+  itemIds: readonly string[],
+  journeyError: { error: unknown } | null,
+): Promise<void> {
+  const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  const problems: string[] = []
+  try {
+    problems.push(...(await revertLiveExperiments(founder, run.prefix)))
+  } catch (error) {
+    problems.push(`reverting the run's experiments: ${messageOf(error)}`)
+  }
+  try {
+    await restorePolicy(founder, run.path, run.value)
+  } catch (error) {
+    problems.push(messageOf(error))
+  }
+  const left =
+    problems.length === 0
+      ? null
+      : new Error(`the journey left tuning state behind: ${problems.join("; ")}`)
+  const first =
+    journeyError && left
+      ? {
+          error: new AggregateError(
+            [journeyError.error, left],
+            `${messageOf(journeyError.error)} (and ${left.message})`,
+            { cause: journeyError.error },
+          ),
+        }
+      : (journeyError ?? (left ? { error: left } : null))
+  await endWork(founder, itemIds, first)
+}
+
+/**
+ * Fills the Tuning screen's "New experiment" form (open the screen first) and creates the
+ * experiment: the setting and its new value, the default measure ("Human touches per item"), one
+ * guardrail by its label, the window in items. A change that widens asks twice, so with `widening`
+ * it presses "Create experiment" and then "Create widening experiment". It does not wait for the
+ * card: the journey does.
+ */
+export async function createExperimentOnScreen(
+  screen: Screen,
+  spec: {
+    title: string
+    hypothesis: string
+    path: string
+    value: number
+    guardrail: string
+    items: number
+    widening?: boolean
+  },
+): Promise<void> {
+  await screen.getByRole("button", "New experiment").tap()
+  const form = screen.getByRole("form", "New experiment")
+  await form.getByLabel("Title").fill(spec.title)
+  await form.getByLabel("Hypothesis").fill(spec.hypothesis)
+  await form.getByLabel("Setting").selectOption(spec.path)
+  await form.getByLabel("New value").fill(String(spec.value))
+  await form.getByLabel(spec.guardrail).check()
+  await form.getByLabel("Window size").fill(String(spec.items))
+  await form.getByRole("button", "Create experiment").tap()
+  if (spec.widening) await form.getByRole("button", "Create widening experiment").tap()
 }
