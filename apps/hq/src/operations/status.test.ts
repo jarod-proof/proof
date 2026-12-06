@@ -14,6 +14,8 @@ import {
   proposals,
   runs,
   spend,
+  experiments,
+  tuningProposals,
 } from "../db/schema"
 
 const BASE = "http://localhost:3100"
@@ -36,6 +38,7 @@ interface StatusJson {
   autonomy: { paused: boolean }
   intent: { activeGoals: number; specsAwaitingItems: number; pickup: string }
   designs: { waitingForYou: number }
+  tuning: { waitingForYou: number }
 }
 
 // get_factory_status over the real app on PGlite, with the clock fixed at 2026-11-17T12:00:00Z.
@@ -154,6 +157,7 @@ describe("get_factory_status (PGlite)", () => {
       "now",
       "pendingProposals",
       "runners",
+      "tuning",
       "work",
     ])
     for (const r of body.runners) {
@@ -259,6 +263,7 @@ describe("get_factory_status (PGlite)", () => {
       "now",
       "pendingProposals",
       "runners",
+      "tuning",
       "work",
     ])
     expect(body.runners.map((r) => r.runner)).toEqual(["eve", "sandbox", "box"])
@@ -306,12 +311,14 @@ describe("get_factory_status (PGlite)", () => {
         "now",
         "pendingProposals",
         "runners",
+        "tuning",
         "work",
       ].sort(),
     )
     expect(idle.autonomy).toEqual({ paused: false })
     expect(idle.intent).toEqual({ activeGoals: 0, specsAwaitingItems: 0, pickup: "ask" })
     expect(idle.designs).toEqual({ waitingForYou: 0 })
+    expect(idle.tuning).toEqual({ waitingForYou: 0 })
     expect(idle.runners).toHaveLength(3)
     await pauseAgents(hq.db, { founderId: founder.userId, note: "hold", now: NOW })
     try {
@@ -323,6 +330,62 @@ describe("get_factory_status (PGlite)", () => {
       await resumeAgents(hq.db, { founderId: founder.userId, now: NOW })
     }
     expect((await ok()).autonomy).toEqual({ paused: false })
+  })
+
+  it("tuning.waitingForYou counts awaiting_founder and revert_failed experiments and pending promotions, and every earlier field is unchanged", async () => {
+    const earlier = await ok()
+    const exp = (id: string, status: "running" | "awaiting_founder" | "revert_failed" | "kept") =>
+      hq.db.insert(experiments).values({
+        id,
+        title: id,
+        hypothesis: "h",
+        status,
+        changes: [{ path: `attempts.${id}`, before: 1, after: 2 }],
+        primaryMetric: "changeFailRate",
+        primaryDirection: "lower",
+        guardrails: [{ id: "changeFailRate", limit: 10 }],
+        windowKind: "items",
+        windowN: 5,
+        autoKeep: true,
+        widening: false,
+        baseVersion: 0,
+        appliedVersion: 1,
+        baseline: {},
+        startedBy: "f",
+        startedAt: NOW,
+        createdAt: NOW,
+      })
+    const prop = (id: string, kind: "experiment" | "promotion", status: "pending" | "declined") =>
+      hq.db.insert(tuningProposals).values({
+        id,
+        kind,
+        status,
+        source: kind === "promotion" ? "earned_autonomy" : "tuner",
+        title: id,
+        evidence: "e",
+        risk: "r",
+        changes: [{ path: "autonomy.github_issue", before: "observe", after: "open_pr" }],
+        dedupeKey: id,
+        createdAt: NOW,
+      })
+    try {
+      await exp("a", "running")
+      await exp("b", "awaiting_founder")
+      await exp("c", "revert_failed")
+      await exp("d", "kept")
+      await prop("p1", "promotion", "pending")
+      await prop("p2", "promotion", "declined")
+      await prop("p3", "experiment", "pending")
+      const now = await ok()
+      expect(now.tuning).toEqual({ waitingForYou: 3 })
+      const { tuning: _a, ...rest } = now
+      const { tuning: _b, ...restBefore } = earlier
+      expect(rest).toEqual(restBefore)
+    } finally {
+      await hq.db.execute(
+        sql`truncate table "hq"."tuning_proposals", "hq"."experiment_events", "hq"."experiments" cascade`,
+      )
+    }
   })
 
   it("a key with hq_run:read and hq_proposal:read but not hq_spend:read gets 403", async () => {
@@ -436,8 +499,35 @@ describe("get_factory_status without the work tables (PGlite)", () => {
         "now",
         "pendingProposals",
         "runners",
+        "tuning",
         "work",
       ])
+    } finally {
+      await hq.close()
+    }
+  })
+})
+
+// An hq deployed before the tuning migration has no tuning tables: every screen's sidebar still works.
+describe("get_factory_status without the tuning tables (PGlite)", () => {
+  it("with the tuning tables dropped, get_factory_status answers 200 with tuning.waitingForYou 0 and every other field intact", async () => {
+    const hq = await createHqHarness({ founderEmails: ["founder@example.com"], now: () => NOW })
+    try {
+      const founder = await hq.signUp("founder@example.com")
+      const read = async () => {
+        const res = await hq.app.request(`${BASE}/v1/factory/status`, {
+          headers: { origin: BASE, cookie: founder.cookie },
+        })
+        expect(res.status).toBe(200)
+        return (await res.json()) as StatusJson
+      }
+      const withTables = await read()
+      for (const table of ["experiment_events", "experiments", "tuning_proposals"]) {
+        await hq.db.execute(sql.raw(`drop table "hq"."${table}" cascade`))
+      }
+      const body = await read()
+      expect(body.tuning).toEqual({ waitingForYou: 0 })
+      expect(body).toEqual(withTables)
     } finally {
       await hq.close()
     }

@@ -104,7 +104,13 @@ describe("Approvals: the pipeline section", () => {
     const region = await pipeline(app)
     // After the proposals' Needs you section, before Recently decided.
     const headings = [...app.container.querySelectorAll("h2")].map((h) => h.id)
-    expect(headings).toEqual(["needs-you", "work-needs", "design-reviews", "recently-decided"])
+    expect(headings).toEqual([
+      "needs-you",
+      "work-needs",
+      "design-reviews",
+      "tuning",
+      "recently-decided",
+    ])
     expect(proposal.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     expect(region.querySelector("h2 span")?.textContent).toBe("4")

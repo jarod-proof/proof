@@ -1,5 +1,10 @@
+import { Link } from "@tanstack/react-router"
+
 import type { PolicyChangeView } from "../api/schemas"
 import { whenText } from "../lib/relative-time"
+
+/** The experiment a policy version belongs to, by version number (Tuning's change log). */
+export type ExperimentByVersion = Record<number, { number: number; title: string; status: string }>
 
 const SHOWN = 20
 const VALUE_MAX = 300
@@ -25,12 +30,18 @@ export function PolicyChangeLog({
   changes,
   now,
   failed = false,
+  experimentByVersion,
 }: {
   /** `null` while the log is loading (or when it could not be read, with `failed`). */
   changes: PolicyChangeView[] | null
   /** hq's own clock, so "3h ago" never depends on the browser's. */
   now: string | null
   failed?: boolean
+  /**
+   * Optional: the experiment each version belongs to. A version in it shows a link to Tuning, as
+   * text hq stored (a title is a founder's words). Absent, the log reads exactly as before.
+   */
+  experimentByVersion?: ExperimentByVersion
 }) {
   if (changes === null) {
     return failed ? (
@@ -65,6 +76,14 @@ export function PolicyChangeLog({
             </time>
           </h3>
           {entry.note ? <p className="m-0 text-xs text-soft">{entry.note}</p> : null}
+          {experimentByVersion?.[entry.version] ? (
+            <p className="m-0 text-xs text-soft">
+              <Link to="/tuning" className="underline">
+                {`Experiment #${experimentByVersion[entry.version]?.number}: ${experimentByVersion[entry.version]?.title}`}
+              </Link>
+              {` (${experimentByVersion[entry.version]?.status})`}
+            </p>
+          ) : null}
           <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
             {entry.changes.map((change) => (
               <li key={change.path} className="font-mono text-xs text-soft wrap-anywhere">

@@ -615,6 +615,23 @@ describe("budgets, reserve, notifications, tiers and sandbox", () => {
     expect(sent.attempts).toEqual(loaded.attempts)
   })
 
+  it("Save on the Runner screen sends guardrails unchanged (a limit a founder tightened to 5 included) and never invalid_shape", async () => {
+    const a = autonomyPolicyFixture()
+    const tightened = structuredClone(a.policy.guardrails)
+    tightened.changeFailRate.limit = 5
+    const hq = createFakeHq({ autonomy: { ...a, policy: { ...a.policy, guardrails: tightened } } })
+    const app = await runner(hq)
+    await editSentry(app)
+    await app.user.click(await saveReady(app))
+    await app.findByText("Saved as version 1.")
+    expect(saves(hq)).toHaveLength(1)
+    const sent = policyOf(saves(hq)[0])
+    expect(sent.guardrails).toEqual(tightened)
+    expect(sent.guardrails.changeFailRate.limit).toBe(5)
+    expect(app.queryByText(/invalid_shape|missing or is not the kind/)).toBeNull()
+    expect(hq.state.autonomy.policy.guardrails).toEqual(tightened)
+  })
+
   it("lowering attempts per item warns that an item may be stranded; the effective limit is stated", async () => {
     const app = await runner()
     const budgets = region(app, "Budgets per attempt")

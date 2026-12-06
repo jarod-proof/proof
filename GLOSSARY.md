@@ -246,6 +246,16 @@ everywhere: a new concept gets a line here before it gets code. Keep each entry 
   file. A push to its pull request voids an accept.
 - **Design comment** — a founder's note on a version, optionally pinned to a spot, with agent replies and a
   resolved state. Comment text is data and renders as plain text.
+- **SDLC metric** — one number about how work items move, computed from stored facts over a UTC range
+  (`24h`, `7d`, `30d`); no data reads "No data in range", an unobserved source "Not connected", never zero.
+- **Guardrail** — a limit in the policy (`guardrails`) on an SDLC metric: breaching it reverts an experiment;
+  a `target` only watches. A founder tunes the limit, never the kind or direction.
+- **Experiment** — a founder-started, time-boxed change to one to three enforced policy settings, judged against the
+  guardrails and reverted by the system if one trips. It never goes past what a founder decided.
+- **Earned autonomy** — a pending proposal, made when a signal class has a clean record, to raise it one
+  level. Only a founder's save promotes it, and never above `FOUNDER_DECISIONS`.
+- **Replay** — a counterfactual: what a policy change "would have" done to past incidents. Labelled so, never
+  shown as measured, and it lists what it cannot replay.
 
 ## The web app
 

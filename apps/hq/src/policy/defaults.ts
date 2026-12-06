@@ -1,5 +1,6 @@
 // The policy a repo has before a founder saves one. Everything observes; nothing is on.
 import { deepFreeze, KNOWN_SANDBOX_TOOLS } from "./constants"
+import { DEFAULT_GUARDRAILS } from "./guardrails"
 import type { PolicyConfig } from "./types"
 
 // The check texts are the mock's, with every auto-revert and feature-flag claim removed: neither
@@ -39,4 +40,5 @@ export const DEFAULT_POLICY: PolicyConfig = deepFreeze({
     everything_else: "digest",
   },
   sandboxTools: [...KNOWN_SANDBOX_TOOLS],
+  guardrails: DEFAULT_GUARDRAILS,
 })

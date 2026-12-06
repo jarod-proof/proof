@@ -2,12 +2,13 @@ import { useInfiniteQuery, useMutation, useQueries, useQuery } from "@tanstack/r
 import { useRef, useState } from "react"
 
 import { HqError } from "../api/errors"
-import { hqKeys } from "../api/query-keys"
-import type { DesignDetail, NeedsYou, Proposal, WorkBoard } from "../api/schemas"
+import { hqKeys, tuningMutationKeys } from "../api/query-keys"
+import type { DesignDetail, NeedsYou, Proposal, TuningView, WorkBoard } from "../api/schemas"
 import { DesignReviewSection } from "../components/design-review-section"
 import { ProposalCard } from "../components/proposal-card"
 import { errorMessage } from "../components/states"
 import { needKey, type NeedsYouActions } from "../components/needs-you-card"
+import { TuningDecisionsSection } from "../components/tuning-decisions-section"
 import { WorkNeedsSection } from "../components/work-needs-section"
 import { waitsForFounder } from "../lib/design-waiting"
 import { useHq } from "../lib/use-hq"
@@ -200,11 +201,74 @@ function useDesignReviews(): Load<DesignDetail[]> {
   }
 }
 
+/**
+ * What Tuning waits on a founder for: finished trials to keep or revert (awaiting_founder) and
+ * failed reverts, and the earned promotions. A tuner's experiment proposal is not a decision here:
+ * it starts a trial on the Tuning screen. Same write rules as the pipeline's: from a click only,
+ * once, never retried, one at a time; a keep or revert that finds the trial decided says so.
+ */
+function useTuningDecisions() {
+  const { client, queryClient } = useHq()
+  const { pending, errors, notice, write } = useOneWrite({
+    queryClient,
+    invalidate: tuningMutationKeys(),
+  })
+  const tuning = useQuery({ queryKey: hqKeys.tuning(), queryFn: () => client.getTuning() })
+  const view: TuningView | undefined = tuning.data
+  const experiments = (view?.experiments ?? []).filter(
+    (e) => e.status === "awaiting_founder" || e.status === "revert_failed",
+  )
+  const proposals = (view?.proposals ?? []).filter((p) => p.kind === "promotion")
+
+  const decideExperiment = (id: string, decision: "keep" | "revert") => {
+    const title = experiments.find((e) => e.id === id)?.title ?? "the experiment"
+    void write(id, async () => {
+      try {
+        await client.decideExperiment({ experimentId: id, decision })
+      } catch (error) {
+        if (error instanceof HqError && error.kind === "conflict") {
+          throw new HqError({ kind: "conflict", status: 409, message: ALREADY_DECIDED })
+        }
+        throw error
+      }
+      return decision === "keep" ? `Kept: ${title}.` : `Reverted: ${title}.`
+    })
+  }
+  const decideProposal = (id: string, decision: "promote" | "decline") => {
+    const title = proposals.find((p) => p.id === id)?.title ?? "the promotion"
+    void write(id, async () => {
+      await client.decideTuningProposal({ proposalId: id, decision })
+      return decision === "promote" ? `Promotion approved: ${title}.` : `Declined: ${title}.`
+    })
+  }
+
+  // A refetch that failed keeps the last good read on screen; only a first failure is an error.
+  const load = view
+    ? ({ status: "ready" } as const)
+    : tuning.isError
+      ? failure(tuning)
+      : ({ status: "loading" } as const)
+  return {
+    experiments,
+    proposals,
+    ladder: view?.ladder ?? [],
+    pending,
+    errors,
+    notice,
+    load,
+    onKeep: (id: string) => decideExperiment(id, "keep"),
+    onRevert: (id: string) => decideExperiment(id, "revert"),
+    onApprove: (id: string) => decideProposal(id, "promote"),
+    onDecline: (id: string) => decideProposal(id, "decline"),
+  }
+}
+
 /** The Approvals screen: the pending proposals, the pipeline's needs, and the last decided ones. */
 export function Approvals() {
   const { client } = useHq()
   const pipeline = usePipeline()
   const designReviews = useDesignReviews()
+  const tuning = useTuningDecisions()
   const [notices, setNotices] = useState<Record<string, Notice>>({})
   const dropNotice = (id: string) =>
     setNotices((current) => {
@@ -273,6 +337,7 @@ export function Approvals() {
             notice={pipeline.notice}
           />
           <DesignReviewSection load={designReviews} />
+          <TuningDecisionsSection {...tuning} />
         </>
       }
     />

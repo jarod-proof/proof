@@ -2,8 +2,8 @@
 // Fails unless hq's real-Postgres tests ran and passed: usage `node scripts/assert-hq-real-postgres.mjs
 // <vitest json report>`. Those blocks (apps/hq/src/data/spend.test.ts, grant-requests.test.ts,
 // founders-concurrency.test.ts, signals-race.test.ts, attempts-race.test.ts, attempts-day-race.test.ts,
-// pause-race.test.ts, policy-race.test.ts, readiness-race.test.ts and spec-items-race.test.ts) skip
-// themselves
+// pause-race.test.ts, policy-race.test.ts, readiness-race.test.ts, spec-items-race.test.ts,
+// experiments-race.test.ts and experiment-sweep-race.test.ts) skip themselves
 // when no `*_test` or `*_wt_*` database is configured, and vitest reports a skip as success. In CI a skip means the service database or
 // HQ_TEST_DATABASE_URL is wrong.
 import { readFileSync } from "node:fs"
@@ -19,6 +19,8 @@ const FILES = [
   /src[\\/]data[\\/]policy-race\.test\.ts$/,
   /src[\\/]data[\\/]readiness-race\.test\.ts$/,
   /src[\\/]data[\\/]spec-items-race\.test\.ts$/,
+  /src[\\/]data[\\/]experiments-race\.test\.ts$/,
+  /src[\\/]data[\\/]experiment-sweep-race\.test\.ts$/,
 ]
 const BLOCK = /real Postgres/
 

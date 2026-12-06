@@ -2,7 +2,7 @@
 // case below runs against the REAL app and against the fake, and both replies are parsed with the
 // same zod schemas the client uses and compared on status, error code and the keys of the body.
 import { eq, sql } from "drizzle-orm"
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest"
 import { z } from "zod"
 
 import { seedAutonomy } from "../scripts/seed-autonomy.mjs"
@@ -31,6 +31,17 @@ import {
   retryReplySchema,
   revertReplySchema,
   savedPolicyReplySchema,
+  createdExperimentSchema,
+  experimentDecisionReplySchema,
+  PROPOSAL_DECIDED_STATUSES,
+  PROPOSAL_KINDS,
+  PROPOSAL_SOURCES,
+  WINDOW_KINDS,
+  proposalDecisionReplySchema,
+  replayReportSchema,
+  replayRowSchema,
+  sdlcViewSchema as sdlcViewSchemaWeb,
+  tuningViewSchema,
   sessionReplySchema,
   specDetailSchema,
   stateReplySchema,
@@ -72,6 +83,15 @@ import {
   specStrict,
   valueStrict,
 } from "../web/src/test/fake-intent"
+import { sdlcStrict } from "../web/src/test/fake-sdlc"
+import {
+  createdExperimentStrict,
+  experimentDecisionStrict,
+  proposalDecisionStrict,
+  replayStrict as replayReportStrict,
+  tuningStrict,
+  tuningWaitingOf,
+} from "../web/src/test/fake-tuning"
 import {
   createFakeHq,
   digestStrict,
@@ -87,12 +107,16 @@ import {
   digestFixture,
   digestPipelineFixture,
   emptyDigestPipeline,
+  emptyTuningFixture,
   factoryStatusFixture,
   goalsFixture,
   needsYouFixture,
   policyFixture,
   proposalFixture,
   readinessFixture,
+  SDLC_GOAL,
+  sdlcByRangeFixture,
+  sdlcFixture,
   specsFixture,
   workBoardFixture,
   workItemsFixture,
@@ -101,12 +125,27 @@ import { createHqHarness } from "./app.test.helpers"
 import { requestDesign, recordVersion } from "./data/designs"
 import { createGoal } from "./data/goals"
 import { insertPolicyVersion } from "./data/policy"
-import { resetWork, seedItem } from "./data/work.test.helpers"
+import { seedSdlcFixture } from "./data/sdlc.test.helpers"
+import { resetWork, seedAttempt, seedItem } from "./data/work.test.helpers"
 import { createProposal } from "./data/proposals"
 import { maximalSpecFields, specBody } from "./data/spec-guard.test.helpers"
 import { createSpec } from "./data/specs"
-import { entries, entryVersions, proposals, runs, spend } from "./db/schema"
+import {
+  entries,
+  entryVersions,
+  EXPERIMENT_WINDOW_KINDS,
+  proposals,
+  runs,
+  spend,
+  TUNING_PROPOSAL_KINDS,
+  TUNING_PROPOSAL_SOURCES,
+  TUNING_PROPOSAL_STATUSES,
+  tuningProposals,
+} from "./db/schema"
+import { sdlcFixture as metricsFixture } from "./metrics/fixture"
+import { sdlcViewSchema } from "./operations/sdlc"
 import { DEFAULT_POLICY } from "./policy/defaults"
+import type { TuningChange } from "./tuning/types"
 import { createLazyHq } from "./lazy-hq"
 
 const BASE = "http://localhost:3100"
@@ -984,6 +1023,412 @@ describe("the fake answers get_digest as hq does", () => {
     expect(body.events.length).toBeGreaterThan(0)
     expect(body.decisions.length).toBeGreaterThan(0)
     expect(digestStrict.safeParse(body).success).toBe(true)
+  })
+})
+
+// get_sdlc: the real operation over the metrics fixture's rows and the fake over `sdlcFixture`,
+// compared on status, error code, body keys and the client's error kind, as the digest row above
+// does; plus the exact top-level keys of the real reply, the fixture equal to the real body value
+// for value, and the web client's schema holding both.
+describe("the fake answers get_sdlc as hq does", () => {
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  const cookies = {} as Record<Caller, string>
+  const fetchAs = (as: Caller, path: string) => harnessFetch(hq.app, cookies[as])(`${BASE}${path}`)
+  let goalId = ""
+  const get = (path: string, status: number, code: string | null, schema?: z.ZodType): Step => ({
+    method: "GET",
+    path: () => path,
+    schema,
+    status,
+    code,
+  })
+  const sdlcScenarios: Scenario[] = [
+    ...(["24h", "7d", "30d"] as const).map(
+      (range): Scenario => ({
+        name: `founder get_sdlc ${range}`,
+        as: "founder",
+        steps: [get(`/v1/sdlc?range=${range}`, 200, null, sdlcViewSchemaWeb)],
+      }),
+    ),
+    ...["?range=1y", "", "?range=24H", "?range="].map(
+      (q): Scenario => ({
+        name: `get_sdlc with ${q === "" ? "no range" : q} is 400`,
+        as: "founder",
+        steps: [get(`/v1/sdlc${q}`, 400, "BAD_REQUEST")],
+      }),
+    ),
+    {
+      name: "signed-out get_sdlc",
+      as: "signed-out",
+      steps: [get("/v1/sdlc?range=7d", 401, "UNAUTHORIZED")],
+    },
+    {
+      name: "non-founder get_sdlc",
+      as: "non-founder",
+      steps: [get("/v1/sdlc?range=7d", 403, "FORBIDDEN")],
+    },
+    {
+      name: "a write to /v1/sdlc is a 404",
+      as: "founder",
+      steps: [{ ...get("/v1/sdlc", 404, "NOT_FOUND"), method: "POST", body: {} }],
+    },
+  ]
+
+  beforeAll(async () => {
+    hq = await createHqHarness({
+      founderEmails: ["founder@example.com"],
+      now: () => metricsFixture().now,
+    })
+    const founder = await hq.signUp("founder@example.com")
+    cookies.founder = founder.cookie
+    cookies["non-founder"] = (await hq.signUp("someone@example.com")).cookie
+    cookies["signed-out"] = ""
+    await seedSdlcFixture(hq.db)
+    // One active goal, so GoalView's shape is compared too (its id is the real row's).
+    goalId = (
+      await createGoal(hq.db, {
+        name: SDLC_GOAL.name,
+        metric: {
+          source: "founder",
+          label: SDLC_GOAL.label,
+          unit: SDLC_GOAL.unit,
+          baseline: SDLC_GOAL.baseline,
+          target: SDLC_GOAL.target,
+        },
+        state: "active",
+        currentValue: SDLC_GOAL.current,
+        founderId: founder.userId,
+        now: metricsFixture().now,
+      })
+    ).goalId
+  })
+  afterAll(async () => {
+    await hq.close()
+  })
+
+  it.each(sdlcScenarios)("$name", async ({ as, steps }) => {
+    const real = await runSteps(steps, harnessFetch(hq.app, cookies[as]), "")
+    const fake = createFakeHq({ caller: as })
+    const faked = await runSteps(steps, fake.fetch, "")
+    const expected = {
+      statuses: steps.map((s) => s.status),
+      codes: steps.map((s) => s.code),
+    }
+    expect({ statuses: real.statuses, codes: real.codes }).toEqual(expected)
+    expect({ statuses: faked.statuses, codes: faked.codes }).toEqual(expected)
+    expect(real.parsed.every(Boolean)).toBe(true)
+    expect(faked.parsed.every(Boolean)).toBe(true)
+    expect(faked.keys).toEqual(real.keys)
+    expect(faked.kinds).toEqual(real.kinds)
+  })
+
+  it("the founder's reply has the SdlcView keys, 14 tiles in four groups and the strict schema", async () => {
+    const res = await fetchAs("founder", "/v1/sdlc?range=30d")
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        "deploy",
+        "from",
+        "generatedAt",
+        "goals",
+        "groups",
+        "range",
+        "roles",
+        "series",
+        "sources",
+        "stages",
+        "to",
+      ].sort(),
+    )
+    const view = sdlcViewSchema.parse(body)
+    expect(view.groups.map((g) => g.id)).toEqual([
+      "instability",
+      "throughput",
+      "efficiency",
+      "outcome",
+    ])
+    expect(view.groups.flatMap((g) => g.tiles)).toHaveLength(14)
+    expect(view.sources.map((x) => x.source)).toHaveLength(5)
+  })
+
+  it.each(["24h", "7d", "30d"] as const)(
+    "the web schema parses the real %s reply and sdlcFixture equals it, value for value",
+    async (range) => {
+      const res = await fetchAs("founder", `/v1/sdlc?range=${range}`)
+      const body = await res.json()
+      expect(sdlcViewSchemaWeb.safeParse(body).success).toBe(true)
+      expect(sdlcStrict.safeParse(body).success).toBe(true)
+      expect(sdlcFixture(range, goalId)).toEqual(body)
+      expect(sdlcStrict.safeParse(sdlcFixture(range)).success).toBe(true)
+      // the goal is in the body, so GoalView's own shape was compared too
+      expect((body as { goals: unknown[] }).goals).toHaveLength(1)
+    },
+  )
+
+  it("the fake refuses a fixture hq would never send: an extra key, a missing tile, a bad range", () => {
+    const view = sdlcFixture("7d")
+    for (const bad of [
+      { ...view, extra: 1 },
+      {
+        ...view,
+        groups: view.groups.map((g, i) => (i === 0 ? { ...g, tiles: g.tiles.slice(1) } : g)),
+      },
+      { ...view, range: "1y" },
+    ]) {
+      expect(() => createFakeHq({ sdlc: { ...sdlcByRangeFixture(), "7d": bad as never } })).toThrow(
+        FakeHqError,
+      )
+    }
+  })
+})
+
+// create_experiment and decide_experiment: the real half of the contract row. The web client, its
+// schemas and the fake's answers are Task 14's; until then this pins what the fake must match: the
+// callers' statuses and codes, the 400s of the caps, the keys of the reply and a decision's states.
+describe("create_experiment and decide_experiment: the real answers the fake must match (Task 14 adds the fake)", () => {
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  const cookies = {} as Record<Caller, string>
+  const send = (as: Caller, path: string, body: unknown) =>
+    harnessFetch(hq.app, cookies[as])(`${BASE}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  const draft = {
+    title: "Fewer attempts a day",
+    hypothesis: "A tighter daily cap loses no merged work",
+    changes: [{ path: "attempts.perDay", after: 20 }],
+    primaryMetric: "changeFailRate",
+    guardrails: [{ id: "changeFailRate" }],
+    window: { kind: "items", n: 15 },
+  }
+
+  beforeAll(async () => {
+    hq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    cookies.founder = (await hq.signUp("founder@example.com")).cookie
+    cookies["non-founder"] = (await hq.signUp("someone@example.com")).cookie
+    cookies["signed-out"] = ""
+  })
+  afterAll(async () => {
+    await hq.close()
+  })
+
+  it.each([
+    ["signed-out", 401, "UNAUTHORIZED"],
+    ["non-founder", 403, "FORBIDDEN"],
+  ] as const)("%s create_experiment and decide_experiment are %i", async (as, status, code) => {
+    for (const [path, body] of [
+      ["/v1/experiments", draft],
+      ["/v1/experiments/x/decision", { experimentId: "x", decision: "revert" }],
+    ] as const) {
+      const res = await send(as, path, body)
+      expect(res.status, path).toBe(status)
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(code)
+    }
+  })
+
+  it("a founder's start answers 200 with exactly the five keys, and the same path again is 409", async () => {
+    const res = await send("founder", "/v1/experiments", draft)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(Object.keys(body).sort()).toEqual(
+      ["experimentId", "number", "policyVersion", "status", "widening"].sort(),
+    )
+    expect(body).toMatchObject({ number: 1, status: "running", policyVersion: 1, widening: false })
+    const again = await send("founder", "/v1/experiments", draft)
+    expect(again.status).toBe(409)
+    expect(((await again.json()) as { error: { code: string } }).error.code).toBe("CONFLICT")
+    // a decision: keep from running is 409, an unknown id 404, a bad decision and a long note 400, revert 200
+    const id = body.experimentId as string
+    const decision = (b: object) => send("founder", `/v1/experiments/${id}/decision`, b)
+    expect((await decision({ experimentId: id, decision: "keep" })).status).toBe(409)
+    expect((await decision({ experimentId: id, decision: "maybe" })).status).toBe(400)
+    expect(
+      (await decision({ experimentId: id, decision: "revert", note: "n".repeat(301) })).status,
+    ).toBe(400)
+    const other = crypto.randomUUID()
+    expect(
+      (
+        await send("founder", `/v1/experiments/${other}/decision`, {
+          experimentId: other,
+          decision: "revert",
+        })
+      ).status,
+    ).toBe(404)
+    const reverted = await decision({ experimentId: id, decision: "revert" })
+    expect(reverted.status).toBe(200)
+    expect(await reverted.json()).toEqual({ status: "reverted" })
+  })
+
+  it("a 121-character title and a 501-character hypothesis are 400 BAD_REQUEST for a founder, never 500", async () => {
+    for (const over of [{ title: "t".repeat(121) }, { hypothesis: "h".repeat(501) }]) {
+      const res = await send("founder", "/v1/experiments", { ...draft, ...over })
+      expect(res.status).toBe(400)
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("BAD_REQUEST")
+    }
+  })
+})
+
+// get_tuning, run_tuner and decide_tuning_proposal: the real half of the contract row. The web
+// client, its schemas and the fake's answers are Task 14's; until then this pins what the fake must
+// match: the callers' statuses and codes, the exact keys of every reply and a decision's states.
+describe("get_tuning, run_tuner and decide_tuning_proposal: the real answers the fake must match (Task 14 adds the fake)", () => {
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  const cookies = {} as Record<Caller, string>
+  const send = (as: Caller, method: "GET" | "POST", path: string, body?: unknown) =>
+    harnessFetch(hq.app, cookies[as])(`${BASE}${path}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  const errorCode = async (res: Response) =>
+    ((await res.json()) as { error: { code: string } }).error.code
+  const seedProposal = (id: string, kind: "experiment" | "promotion") =>
+    hq.db.insert(tuningProposals).values({
+      id,
+      kind,
+      status: "pending",
+      source: kind === "promotion" ? "earned_autonomy" : "tuner",
+      title: `Proposal ${id}`,
+      evidence: "Some evidence",
+      risk: "Some risk",
+      changes:
+        kind === "promotion"
+          ? [{ path: "autonomy.github_issue", before: "observe", after: "open_pr" }]
+          : [{ path: "attempts.perItem", before: 3, after: 2 }],
+      signalClass: kind === "promotion" ? "github_issue" : null,
+      dedupeKey: id,
+      createdAt: new Date("2026-11-17T12:00:00Z"),
+    })
+
+  beforeAll(async () => {
+    hq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    cookies.founder = (await hq.signUp("founder@example.com")).cookie
+    cookies["non-founder"] = (await hq.signUp("someone@example.com")).cookie
+    cookies["signed-out"] = ""
+  })
+  afterAll(async () => {
+    await hq.close()
+  })
+
+  it.each([
+    ["signed-out", 401, "UNAUTHORIZED"],
+    ["non-founder", 403, "FORBIDDEN"],
+  ] as const)(
+    "%s get_tuning, run_tuner and decide_tuning_proposal are %i",
+    async (as, status, code) => {
+      for (const [method, path, body] of [
+        ["GET", "/v1/tuning", undefined],
+        ["POST", "/v1/tuning/proposals/run", {}],
+        ["POST", "/v1/tuning/proposals/x/decision", { proposalId: "x", decision: "decline" }],
+      ] as const) {
+        const res = await send(as, method, path, body)
+        expect(res.status, path).toBe(status)
+        expect(await errorCode(res), path).toBe(code)
+      }
+    },
+  )
+
+  it("a founder's get_tuning is 200 with exactly the seven keys, and an empty hq reads as empty lists", async () => {
+    const res = await send("founder", "GET", "/v1/tuning")
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        "changeLog",
+        "experimentPaths",
+        "experiments",
+        "guardrails",
+        "ladder",
+        "now",
+        "proposals",
+      ].sort(),
+    )
+    expect(body).toMatchObject({
+      experiments: [],
+      proposals: [],
+      changeLog: [],
+      experimentPaths: ["attempts.perItem", "attempts.perDay"],
+    })
+    const ladder = body.ladder as Record<string, unknown>[]
+    expect(ladder.map((e) => e.cls)).toEqual(["github_issue", "ci_failure", "sentry", "posthog"])
+    expect(Object.keys(ladder[0] ?? {}).sort()).toEqual(
+      [
+        "anchorItemId",
+        "blockedBy",
+        "cls",
+        "connected",
+        "counted",
+        "demotionDue",
+        "eligible",
+        "enforced",
+        "label",
+        "level",
+        "nextLevel",
+        "progress",
+        "rule",
+      ].sort(),
+    )
+    expect(Object.keys(body.guardrails as object).sort()).toEqual(
+      [
+        "attemptsPerFix",
+        "changeFailRate",
+        "failedRecovery",
+        "reworkRate",
+        "stillResolved24h",
+      ].sort(),
+    )
+  })
+
+  it("a proposal in get_tuning has exactly the eight keys of TunerProposalView", async () => {
+    await seedProposal("p-keys", "promotion")
+    const body = (await (await send("founder", "GET", "/v1/tuning")).json()) as {
+      proposals: Record<string, unknown>[]
+    }
+    expect(Object.keys(body.proposals[0] ?? {}).sort()).toEqual(
+      ["changes", "createdAt", "evidence", "id", "kind", "risk", "source", "title"].sort(),
+    )
+    await hq.db.delete(tuningProposals)
+  })
+
+  it("run_tuner answers created and existing for a founder", async () => {
+    const res = await send("founder", "POST", "/v1/tuning/proposals/run", {})
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ created: 0, existing: 0 })
+  })
+
+  it("decide_tuning_proposal: decline is 200 { status }, again is 409, an unknown id 404, a bad decision and a long note 400, the wrong kind 400", async () => {
+    await seedProposal("p-1", "promotion")
+    await seedProposal("p-2", "experiment")
+    const decide = (id: string, b: object) =>
+      send("founder", "POST", `/v1/tuning/proposals/${id}/decision`, { proposalId: id, ...b })
+    const wrongKind = await decide("p-2", { decision: "promote" })
+    expect(wrongKind.status).toBe(400)
+    expect(await errorCode(wrongKind)).toBe("BAD_REQUEST")
+    expect((await decide("p-1", { decision: "start" })).status).toBe(400)
+    expect((await decide("p-1", { decision: "maybe" })).status).toBe(400)
+    expect((await decide("p-1", { decision: "decline", note: "n".repeat(301) })).status).toBe(400)
+    expect((await decide("nope", { decision: "decline" })).status).toBe(404)
+    const declined = await decide("p-1", { decision: "decline" })
+    expect(declined.status).toBe(200)
+    expect(await declined.json()).toEqual({ status: "declined" })
+    const again = await decide("p-1", { decision: "decline" })
+    expect(again.status).toBe(409)
+    expect(await errorCode(again)).toBe("CONFLICT")
+    await hq.db.delete(tuningProposals)
+  })
+
+  it("a founder's start of an experiment proposal answers exactly status, experimentId and policyVersion", async () => {
+    await seedProposal("p-4", "experiment")
+    const started = await send("founder", "POST", "/v1/tuning/proposals/p-4/decision", {
+      proposalId: "p-4",
+      decision: "start",
+    })
+    expect(started.status).toBe(200)
+    const body = (await started.json()) as Record<string, unknown>
+    expect(Object.keys(body).sort()).toEqual(["experimentId", "policyVersion", "status"].sort())
+    expect(body).toMatchObject({ status: "accepted", policyVersion: 1 })
   })
 })
 
@@ -4500,5 +4945,610 @@ describe("the fake answers the intent and design routes as hq does", () => {
       ).rejects.toThrow()
     }
     fakeViolations.length = 0
+  })
+})
+
+// ---- Tuning: the fake answers every operation as hq does ----------------------------------------
+// Each case sends the same request to the REAL app (an in-process hq on PGlite) and to the fake, and
+// holds both to the same status, error code, message and hint, the same zod schemas and, where the
+// value is hq's own words, the same value. The agent's two operations are not here: the app has no
+// client method for run_tuner or the sweep.
+describe("createFakeHq answers every Tuning operation with the real wire shapes", () => {
+  type Seen = { status: number; body: unknown }
+  let hq: Awaited<ReturnType<typeof createHqHarness>>
+  let fake: FakeHq
+  const cookies = {} as Record<Caller, string>
+
+  // Every case starts from a fresh hq and a fresh fake: no experiments, no proposals, version 0.
+  beforeEach(async () => {
+    hq = await createHqHarness({ founderEmails: ["founder@example.com"] })
+    cookies.founder = (await hq.signUp("founder@example.com")).cookie
+    cookies["non-founder"] = (await hq.signUp("someone@example.com")).cookie
+    cookies["signed-out"] = ""
+    fake = createFakeHq()
+  }, 120_000)
+  afterEach(async () => {
+    await hq.close()
+  })
+
+  const one = async (res: Response): Promise<Seen> => ({
+    status: res.status,
+    body: await res.json().catch(() => undefined),
+  })
+  const real = async (
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    as: Caller = "founder",
+  ) =>
+    one(
+      await harnessFetch(hq.app, cookies[as])(`${BASE}${path}`, {
+        method,
+        headers: body === undefined ? {} : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    )
+  const faked = async (
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    target: FakeHq = fake,
+  ) =>
+    one(
+      await target.fetch(`${BASE}${path}`, {
+        method,
+        headers: body === undefined ? {} : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    )
+  const errorOf = (seen: Seen) =>
+    (seen.body as { error?: { code: string; message: string; hint?: string } }).error
+  /** The same request to both: the same status and, for an error, the same code, message and hint. */
+  async function both(method: "GET" | "POST", path: string, body?: unknown) {
+    const r = await real(method, path, body)
+    const f = await faked(method, path, body)
+    expect(f.status, `${method} ${path}: status`).toBe(r.status)
+    if (r.status >= 400) {
+      expect(errorOf(f), `${method} ${path}: error`).toEqual(errorOf(r))
+    }
+    return { r, f }
+  }
+  /** Same status and code only: the message of a zod refusal is each side's own wording. */
+  async function bothCode(method: "GET" | "POST", path: string, body?: unknown) {
+    const r = await real(method, path, body)
+    const f = await faked(method, path, body)
+    expect(f.status, `${method} ${path}: status`).toBe(r.status)
+    expect(errorOf(f)?.code, `${method} ${path}: code`).toBe(errorOf(r)?.code)
+    return { r, f }
+  }
+  const draft = {
+    title: "Fewer attempts a day",
+    hypothesis: "A tighter daily cap loses no merged work",
+    changes: [{ path: "attempts.perDay", after: 20 }],
+    primaryMetric: "changeFailRate",
+    guardrails: [{ id: "changeFailRate" }],
+    window: { kind: "items", n: 15 },
+  }
+  // zod's plain object drops a key it does not know, so the view is first held to its exact key
+  // set, in both: a key hq adds to an experiment, a proposal or a change-log entry fails here.
+  const view = async (send: typeof real | typeof faked) => {
+    const body = (await send("GET", "/v1/tuning")).body
+    expect(tuningStrict.safeParse(body).success, "get_tuning carries exactly hq's keys").toBe(true)
+    return tuningViewSchema.parse(body)
+  }
+  /** What an experiment's view says that is not an id or a time. */
+  const stable = (e: ReturnType<typeof tuningViewSchema.parse>["experiments"][number]) => {
+    const { id: _id, startedAt: _startedAt, ...rest } = e
+    return rest
+  }
+  const logOf = (v: ReturnType<typeof tuningViewSchema.parse>) =>
+    v.changeLog.map(({ at: _at, by: _by, experiment, ...rest }) => ({
+      ...rest,
+      experiment: experiment && {
+        number: experiment.number,
+        title: experiment.title,
+        status: experiment.status,
+      },
+    }))
+  const seedRealProposal = (
+    id: string,
+    kind: "experiment" | "promotion",
+    changes: TuningChange[],
+  ) =>
+    hq.db.insert(tuningProposals).values({
+      id,
+      kind,
+      status: "pending",
+      source: kind === "promotion" ? "earned_autonomy" : "tuner",
+      title: `Proposal ${id}`,
+      evidence: "Some evidence",
+      risk: "Some risk",
+      changes,
+      signalClass: kind === "promotion" ? "github_issue" : null,
+      dedupeKey: id,
+      createdAt: new Date("2026-11-17T12:00:00Z"),
+    })
+  const seedFakeProposal = (
+    id: string,
+    kind: "experiment" | "promotion",
+    changes: TuningChange[],
+  ) => {
+    // hq lists pending proposals newest first, then by id descending.
+    const sorted = (list: typeof fake.state.tuning.proposals) =>
+      [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || (a.id < b.id ? 1 : -1))
+    fake.state.tuning = {
+      ...fake.state.tuning,
+      proposals: sorted([
+        ...fake.state.tuning.proposals,
+        {
+          id,
+          kind,
+          source: kind === "promotion" ? "earned_autonomy" : "tuner",
+          title: `Proposal ${id}`,
+          evidence: "Some evidence",
+          risk: "Some risk",
+          changes,
+          createdAt: "2026-11-17T12:00:00.000Z",
+        },
+      ]),
+    }
+  }
+  const seedProposal = async (
+    id: string,
+    kind: "experiment" | "promotion",
+    changes: TuningChange[],
+  ) => {
+    await seedRealProposal(id, kind, changes)
+    seedFakeProposal(id, kind, changes)
+  }
+  const PROMO = [{ path: "autonomy.github_issue", before: "observe", after: "open_pr" }]
+
+  it("a signed-out caller is 401, a non-founder 403 and a refused boot 503 on every Tuning operation, in both", async () => {
+    const calls: ["GET" | "POST", string, unknown][] = [
+      ["GET", "/v1/tuning", undefined],
+      ["POST", "/v1/experiments", draft],
+      ["POST", "/v1/experiments/x/decision", { experimentId: "x", decision: "revert" }],
+      ["POST", "/v1/tuning/proposals/x/decision", { proposalId: "x", decision: "decline" }],
+      ["POST", "/v1/tuning/replay", { changes: [{ path: "attempts.perDay", after: 5 }] }],
+    ]
+    for (const [as, status, code] of [
+      ["signed-out", 401, "UNAUTHORIZED"],
+      ["non-founder", 403, "FORBIDDEN"],
+    ] as const) {
+      const other = createFakeHq({ caller: as })
+      for (const [method, path, body] of calls) {
+        // The replay and the read need only a signed-in key's read grant, but a session of a
+        // non-founder is refused by hq before any operation: the same for all five.
+        const r = await real(method, path, body, as)
+        const f = await faked(method, path, body, other)
+        expect(r.status, `${as} ${path}`).toBe(status)
+        expect(f.status, `${as} ${path} fake`).toBe(status)
+        expect(errorOf(r)?.code).toBe(code)
+        expect(errorOf(f)).toEqual(errorOf(r))
+      }
+    }
+    const refusedApp = createLazyHq(
+      async () => {
+        throw new Error("boom")
+      },
+      { error: () => {} },
+    )
+    const refused = createFakeHq({ caller: "refused" })
+    for (const [method, path, body] of calls) {
+      const r = await one(
+        await harnessFetch(refusedApp, "")(`${BASE}${path}`, {
+          method,
+          headers: body === undefined ? {} : { "content-type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      )
+      const f = await faked(method, path, body, refused)
+      expect([r.status, f.status], path).toEqual([503, 503])
+      expect(f.body).toEqual(r.body)
+    }
+  })
+
+  it("a fresh hq: get_tuning is the empty fixture value for value, in both, and parses with the web's schema", async () => {
+    const { r, f } = await both("GET", "/v1/tuning")
+    expect(r.status).toBe(200)
+    expect(tuningViewSchema.safeParse(r.body).success).toBe(true)
+    expect(f.body).toEqual(r.body)
+    expect(r.body).toEqual(emptyTuningFixture())
+  })
+
+  it("create_experiment: the 200 has hq's five keys, and the view, the change log and the policy it leaves agree", async () => {
+    const { r, f } = await both("POST", "/v1/experiments", draft)
+    expect(r.status).toBe(200)
+    for (const seen of [r, f]) {
+      expect(createdExperimentStrict.safeParse(seen.body).success).toBe(true)
+      expect(createdExperimentSchema.safeParse(seen.body).success).toBe(true)
+      expect(Object.keys(seen.body as object).sort()).toEqual(
+        ["experimentId", "number", "policyVersion", "status", "widening"].sort(),
+      )
+      expect(seen.body).toMatchObject({
+        number: 1,
+        status: "running",
+        policyVersion: 1,
+        widening: false,
+      })
+    }
+    const [vr, vf] = [await view(real), await view(faked)]
+    expect(vf.experiments.map(stable)).toEqual(vr.experiments.map(stable))
+    expect(logOf(vf)).toEqual(logOf(vr))
+    expect(vf.guardrails).toEqual(vr.guardrails)
+    expect(vf.ladder).toEqual(vr.ladder)
+    // the policy the experiment saved, its version log and the status count agree
+    const [pr, pf] = [
+      await real("GET", "/v1/autonomy/policy"),
+      await faked("GET", "/v1/autonomy/policy"),
+    ]
+    const attempts = (s: Seen) => s.body as { policy: { attempts: object }; version: number }
+    expect(attempts(pf).policy.attempts).toEqual(attempts(pr).policy.attempts)
+    expect(attempts(pf).version).toBe(attempts(pr).version)
+    const [cr, cf] = [
+      await real("GET", "/v1/autonomy/policy/changes"),
+      await faked("GET", "/v1/autonomy/policy/changes"),
+    ]
+    const notes = (s: Seen) =>
+      (s.body as { changes: { note: string; changes: object[] }[] }).changes.map((c) => [
+        c.note,
+        c.changes,
+      ])
+    expect(notes(cf)).toEqual(notes(cr))
+    const [sr, sf] = [
+      await real("GET", "/v1/factory/status"),
+      await faked("GET", "/v1/factory/status"),
+    ]
+    const waiting = (s: Seen) => (s.body as { tuning: { waitingForYou: number } }).tuning
+    expect(waiting(sf)).toEqual(waiting(sr))
+    // the same path again is held; a different one starts a second; a fourth open is refused
+    await both("POST", "/v1/experiments", draft)
+    const second = await both("POST", "/v1/experiments", {
+      ...draft,
+      changes: [{ path: "attempts.perItem", after: 2 }],
+    })
+    expect(second.r.status).toBe(200)
+    expect((second.r.body as { number: number }).number).toBe(2)
+  })
+
+  it("create_experiment's refusals say what hq says: the draft's checks, the held path and Phase 5's violations", async () => {
+    const bad = async (over: object, status = 400) => {
+      const { r } = await both("POST", "/v1/experiments", { ...draft, ...over })
+      expect(r.status, JSON.stringify(over)).toBe(status)
+    }
+    await bad({ primaryMetric: "deployFrequency" })
+    await bad({ changes: [{ path: "attempts.perItem", after: 3 }] }) // already 3
+    await bad({ changes: [{ path: "attempts.turnLimit", after: 30 }] }) // nothing enforces it
+    await bad({ changes: [{ path: "autonomy.github_issue", after: "open_pr" }] }) // recorded only
+    await bad({ changes: [{ path: "flags.autoDispatch", after: 1 }] }) // not a setting to tune
+    await bad({
+      changes: [
+        { path: "attempts.perDay", after: 20 },
+        { path: "attempts.perDay", after: 10 },
+      ],
+    })
+    await bad({ changes: [{ path: "attempts.perDay", after: "twenty" }] })
+    await bad({ guardrails: [{ id: "changeFailRate", limit: 50 }] }) // looser than the policy's 10
+    await bad({ guardrails: [{ id: "changeFailRate" }, { id: "changeFailRate" }] })
+    await bad({ window: { kind: "days", n: 31 } })
+    // zod's own refusals: the same status and code on both sides
+    for (const over of [
+      { title: "" },
+      { title: "t".repeat(121) },
+      { hypothesis: "h".repeat(501) },
+      { changes: [] },
+      { guardrails: [] },
+      { primaryMetric: "nonsense" },
+      { window: { kind: "weeks", n: 3 } },
+      { window: { kind: "items", n: 101 } },
+      { autoKeep: "yes" },
+      { proposalId: "" },
+    ]) {
+      const { r } = await bothCode("POST", "/v1/experiments", { ...draft, ...over })
+      expect(r.status, JSON.stringify(over)).toBe(400)
+    }
+    // a value the policy refuses: Phase 5's violation shape (headline in the message, one line per
+    // violation in the hint), the audit row it leaves, and the experiment number it burns
+    const refused = await both("POST", "/v1/experiments", {
+      ...draft,
+      changes: [{ path: "attempts.perDay", after: 1000 }],
+    })
+    expect(refused.r.status).toBe(400)
+    expect(errorOf(refused.r)?.message).toContain("Policy refused: attempts.perDay")
+    expect(errorOf(refused.r)?.hint).toContain("attempts.perDay")
+    for (const send of [real, faked]) {
+      const audit = (await send("GET", "/v1/autonomy/audit?kind=policy_refused")).body as {
+        events: { kind: string; actorType: string }[]
+      }
+      expect(audit.events.map((e) => [e.kind, e.actorType])).toContainEqual([
+        "policy_refused",
+        "founder",
+      ])
+    }
+    const ok = await both("POST", "/v1/experiments", draft)
+    expect((ok.r.body as { number: number }).number).toBe(2)
+    expect((ok.f.body as { number: number }).number).toBe(2)
+    // the same path again: held
+    const held = await both("POST", "/v1/experiments", draft)
+    expect(held.r.status).toBe(409)
+    expect(errorOf(held.r)?.message).toBe("attempts.perDay is held by experiment #2")
+    // a second experiment on another path starts; a third on the first's path is still held (the
+    // open limit needs three open experiments on three paths, which only the fake's fixtures reach)
+    await both("POST", "/v1/experiments", {
+      ...draft,
+      changes: [{ path: "attempts.perItem", after: 2 }],
+    })
+    const again = { ...draft, changes: [{ path: "attempts.perDay", after: 10 }] }
+    const heldAgain = await both("POST", "/v1/experiments", again)
+    expect(heldAgain.r.status).toBe(409)
+    expect(errorOf(heldAgain.r)?.message).toBe("attempts.perDay is held by experiment #2")
+  })
+
+  it("decide_experiment: keep from running is 409, revert is 200 and puts the value back, a second is 409, and the words agree", async () => {
+    const [created] = [await both("POST", "/v1/experiments", draft)]
+    const idR = (created.r.body as { experimentId: string }).experimentId
+    const idF = (created.f.body as { experimentId: string }).experimentId
+    const send = async (decision: object, ids: [string, string] = [idR, idF]) => {
+      const r = await real("POST", `/v1/experiments/${ids[0]}/decision`, {
+        experimentId: ids[0],
+        ...decision,
+      })
+      const f = await faked("POST", `/v1/experiments/${ids[1]}/decision`, {
+        experimentId: ids[1],
+        ...decision,
+      })
+      expect(f.status).toBe(r.status)
+      if (r.status >= 400) expect(errorOf(f)).toEqual(errorOf(r))
+      return { r, f }
+    }
+    expect((await send({ decision: "keep" })).r.status).toBe(409)
+    for (const bad of [{ decision: "maybe" }, { decision: "revert", note: "n".repeat(301) }]) {
+      const { r, f } = await send(bad)
+      expect([r.status, f.status]).toEqual([400, 400])
+      expect(errorOf(f)?.code).toBe(errorOf(r)?.code)
+    }
+    const other = crypto.randomUUID()
+    const missing = await send({ decision: "revert" }, [other, other])
+    expect(missing.r.status).toBe(404)
+    const reverted = await send({ decision: "revert", note: "no" })
+    expect(reverted.r.status).toBe(200)
+    expect(experimentDecisionReplySchema.safeParse(reverted.r.body).success).toBe(true)
+    expect(experimentDecisionStrict.safeParse(reverted.r.body).success).toBe(true)
+    expect(experimentDecisionStrict.safeParse(reverted.f.body).success).toBe(true)
+    expect(reverted.f.body).toEqual(reverted.r.body)
+    expect(reverted.r.body).toEqual({ status: "reverted" })
+    const [vr, vf] = [await view(real), await view(faked)]
+    expect(vf.experiments.map(stable)).toEqual(vr.experiments.map(stable))
+    expect(vf.experiments[0]).toMatchObject({ status: "reverted", decision: "reverted_founder" })
+    expect(logOf(vf)).toEqual(logOf(vr))
+    expect(logOf(vf).map((e) => e.note)).toEqual([
+      "Revert experiment #1: Fewer attempts a day",
+      "Experiment #1: Fewer attempts a day",
+    ])
+    const perDay = async (send2: typeof real | typeof faked) =>
+      (
+        (await send2("GET", "/v1/autonomy/policy")).body as {
+          policy: { attempts: { perDay: number } }
+        }
+      ).policy.attempts.perDay
+    expect([await perDay(real), await perDay(faked)]).toEqual([40, 40])
+    // reverting again and keeping a reverted one are both 409, with hq's own words
+    const again = await send({ decision: "revert" })
+    expect(again.r.status).toBe(409)
+    expect(errorOf(again.r)?.message).toBe("Experiment #1 is reverted: it cannot be reverted")
+    expect((await send({ decision: "keep" })).r.status).toBe(409)
+  })
+
+  it("decide_tuning_proposal: decline, the wrong kind, the stale and decided cases, a start and a promotion, in both", async () => {
+    await seedProposal("p-decline", "promotion", PROMO)
+    await seedProposal("p-exp", "experiment", [{ path: "attempts.perItem", before: 3, after: 2 }])
+    await seedProposal("p-promo", "promotion", PROMO)
+    await seedProposal("p-ceiling", "promotion", [
+      { path: "autonomy.github_issue", before: "open_pr", after: "auto_merge" },
+    ])
+    const decide = (id: string, b: object) =>
+      both("POST", `/v1/tuning/proposals/${id}/decision`, { proposalId: id, ...b })
+    // the wrong kind, both ways
+    expect((await decide("p-exp", { decision: "promote" })).r.status).toBe(400)
+    expect((await decide("p-promo", { decision: "start" })).r.status).toBe(400)
+    for (const bad of [{ decision: "maybe" }, { decision: "decline", note: "n".repeat(301) }]) {
+      await bothCode("POST", "/v1/tuning/proposals/p-exp/decision", { proposalId: "p-exp", ...bad })
+    }
+    expect((await decide("nope", { decision: "decline" })).r.status).toBe(404)
+    const declined = await decide("p-decline", { decision: "decline" })
+    expect(declined.r.status).toBe(200)
+    expect(proposalDecisionReplySchema.safeParse(declined.r.body).success).toBe(true)
+    expect(proposalDecisionStrict.safeParse(declined.r.body).success).toBe(true)
+    expect(proposalDecisionStrict.safeParse(declined.f.body).success).toBe(true)
+    expect(declined.f.body).toEqual({ status: "declined" })
+    const again = await decide("p-decline", { decision: "decline" })
+    expect(again.r.status).toBe(409)
+    expect(errorOf(again.r)?.message).toBe("This proposal is already declined")
+    // the promotion: one leaf, one level; the ladder row moves in both
+    const promoted = await decide("p-promo", { decision: "promote", note: "ok" })
+    expect(promoted.r.status).toBe(200)
+    expect(promoted.f.body).toEqual(promoted.r.body)
+    expect(promoted.r.body).toEqual({ status: "accepted", policyVersion: 1 })
+    expect(proposalDecisionStrict.safeParse(promoted.r.body).success).toBe(true)
+    const [vr, vf] = [await view(real), await view(faked)]
+    expect(vf.ladder).toEqual(vr.ladder)
+    expect(vf.ladder[0]).toMatchObject({
+      level: "open_pr",
+      nextLevel: "auto_merge",
+      blockedBy: "founder_decision",
+    })
+    expect(logOf(vf)).toEqual(logOf(vr))
+    expect(vf.proposals.map((p) => p.id)).toEqual(vr.proposals.map((p) => p.id))
+    expect(vf.proposals.map((p) => p.id)).toEqual(["p-exp", "p-ceiling"])
+    // above the founders' ceiling: refused with the policy's own violations, the proposal stays
+    const ceiling = await decide("p-ceiling", { decision: "promote" })
+    expect(ceiling.r.status).toBe(400)
+    expect(errorOf(ceiling.r)?.message).toContain("Policy refused: autonomy.github_issue")
+    // the status count follows the pending promotions (1 left: the ceiling one)
+    const status = async (send: typeof real | typeof faked) =>
+      ((await send("GET", "/v1/factory/status")).body as { tuning: { waitingForYou: number } })
+        .tuning
+    expect(await status(faked)).toEqual(await status(real))
+    expect(tuningWaitingOf(vf)).toBe(1)
+    // a start: the experiment the proposal's default draft makes
+    const started = await decide("p-exp", { decision: "start" })
+    expect(started.r.status).toBe(200)
+    expect(proposalDecisionStrict.safeParse(started.r.body).success).toBe(true)
+    expect(proposalDecisionStrict.safeParse(started.f.body).success).toBe(true)
+    expect(Object.keys(started.f.body as object).sort()).toEqual([
+      "experimentId",
+      "policyVersion",
+      "status",
+    ])
+    expect(started.f.body).toMatchObject({ status: "accepted", policyVersion: 2 })
+    const [sr, sf] = [await view(real), await view(faked)]
+    expect(sf.experiments.map(stable)).toEqual(sr.experiments.map(stable))
+    expect(sf.experiments[0]).toMatchObject({
+      title: "Proposal p-exp",
+      progress: { label: "0 of 7 days" },
+      sofar: "attemptsPerFix: no data yet",
+    })
+    expect(sf.guardrails).toEqual(sr.guardrails)
+    expect(sf.proposals.map((p) => p.id)).toEqual(["p-ceiling"])
+    expect(sr.proposals.map((p) => p.id)).toEqual(["p-ceiling"])
+    // and a start is stale once the policy moved
+    await seedProposal("p-stale", "experiment", [
+      { path: "attempts.perDay", before: 99, after: 98 },
+    ])
+    const stale = await decide("p-stale", { decision: "start" })
+    expect(stale.r.status).toBe(409)
+    expect(errorOf(stale.r)?.message).toBe("The policy changed since this was proposed")
+  })
+
+  it("replay_policy_change: the report is hq's, key for key and value for value, blocked or not, and its refusals agree", async () => {
+    // one incident with two fix attempts (the newest an hour before hq's clock), so a real row exists
+    const firstAt = new Date("2026-11-17T10:00:00Z")
+    const startedAt = new Date("2026-11-17T11:00:00Z")
+    const item = await seedItem(hq.db, {
+      source: "github_issue",
+      state: "stopped",
+      title: "A replayed incident",
+      now: firstAt,
+    })
+    await seedAttempt(hq.db, item.id, { number: 1, now: firstAt, result: "approved" })
+    await seedAttempt(hq.db, item.id, { number: 2, now: startedAt, result: "approved" })
+    fake.state.replayItems = [
+      {
+        itemId: item.id,
+        displayId: item.displayId,
+        title: "A replayed incident",
+        cls: "github_issue",
+        at: startedAt,
+        attemptsToday: 1,
+        itemAttemptsUsed: 1,
+        itemAttemptLimit: null,
+        merge: null,
+        outcome: "stopped",
+      },
+    ]
+    const ok = await both("POST", "/v1/tuning/replay", {
+      changes: [{ path: "attempts.perDay", after: 5 }],
+    })
+    expect(ok.r.status).toBe(200)
+    expect(replayReportSchema.safeParse(ok.r.body).success).toBe(true)
+    expect(ok.f.body).toEqual(ok.r.body)
+    expect((ok.r.body as { evaluated: number }).evaluated).toBe(1)
+    // a change that moves the incident: a real row, which the web's row schema must parse
+    const moved = await both("POST", "/v1/tuning/replay", {
+      changes: [{ path: "attempts.perItem", after: 1 }],
+    })
+    expect(replayReportStrict.safeParse(moved.r.body).success).toBe(true)
+    const rows = (moved.r.body as { rows: unknown[] }).rows
+    expect(rows).toHaveLength(1)
+    expect(replayRowSchema.safeParse(rows[0]).success).toBe(true)
+    expect(moved.f.body).toEqual(moved.r.body)
+    // a second incident whose only fix attempt is ten days old: `days` decides who is replayed
+    const oldAt = new Date("2026-11-07T11:00:00Z")
+    const old = await seedItem(hq.db, {
+      source: "ci_failure",
+      state: "done",
+      title: "An older incident",
+      now: oldAt,
+    })
+    await seedAttempt(hq.db, old.id, { number: 1, now: oldAt, result: "approved" })
+    fake.state.replayItems = [
+      {
+        itemId: old.id,
+        displayId: old.displayId,
+        title: "An older incident",
+        cls: "ci_failure",
+        at: oldAt,
+        attemptsToday: 0,
+        itemAttemptsUsed: 0,
+        itemAttemptLimit: null,
+        merge: null,
+        outcome: "done",
+      },
+      ...fake.state.replayItems,
+    ]
+    for (const [days, evaluated] of [
+      [7, 1],
+      [30, 2],
+    ] as const) {
+      const windowed = await both("POST", "/v1/tuning/replay", {
+        changes: [{ path: "attempts.perDay", after: 5 }],
+        days,
+      })
+      expect((windowed.r.body as { evaluated: number }).evaluated, `days ${days}`).toBe(evaluated)
+      expect(windowed.f.body, `days ${days}`).toEqual(windowed.r.body)
+    }
+    const blocked = await both("POST", "/v1/tuning/replay", {
+      changes: [{ path: "autonomy.ci_failure", after: "auto_merge" }],
+      days: 7,
+    })
+    expect(blocked.f.body).toEqual(blocked.r.body)
+    expect(
+      (blocked.r.body as { blocked: { violations: { rule: string }[] } }).blocked.violations[0]
+        ?.rule,
+    ).toBe("level_above_founder_ceiling")
+    const notConnected = await both("POST", "/v1/tuning/replay", {
+      changes: [{ path: "autonomy.sentry", after: "open_pr" }],
+    })
+    expect(notConnected.f.body).toEqual(notConnected.r.body)
+    expect(JSON.stringify(notConnected.r.body)).toContain("Not connected")
+    const unenforced = await both("POST", "/v1/tuning/replay", {
+      changes: [{ path: "attempts.turnLimit", after: 30 }],
+    })
+    expect(unenforced.f.body).toEqual(unenforced.r.body)
+    expect((unenforced.r.body as { cannotReplay: string[] }).cannotReplay).toEqual([
+      "attempts.turnLimit",
+    ])
+    for (const body of [
+      { changes: [{ path: "tiers.tier1.checks", after: "x" }] },
+      {
+        changes: [
+          { path: "attempts.perDay", after: 5 },
+          { path: "attempts.perDay", after: 6 },
+        ],
+      },
+    ]) {
+      expect((await both("POST", "/v1/tuning/replay", body)).r.status).toBe(400)
+    }
+    for (const body of [
+      { changes: [] },
+      { changes: Array.from({ length: 4 }, (_, i) => ({ path: `attempts.perDay${i}`, after: 1 })) },
+      { changes: [{ path: "attempts.perDay", after: 5 }], days: 0 },
+      { changes: [{ path: "attempts.perDay", after: 5 }], days: 91 },
+      { changes: [{ path: "attempts.perDay", after: 5 }], days: 1.5 },
+    ]) {
+      await bothCode("POST", "/v1/tuning/replay", body)
+    }
+    // it writes nothing: the policy and the experiments are as they were
+    expect((await view(real)).experiments).toEqual([])
+    expect((await real("GET", "/v1/autonomy/policy")).body).toMatchObject({ version: 0 })
+  })
+
+  it("the vocabularies the web names are the ones hq's schema and constant modules declare", () => {
+    expect([...PROPOSAL_KINDS]).toEqual([...TUNING_PROPOSAL_KINDS])
+    expect([...PROPOSAL_SOURCES]).toEqual([...TUNING_PROPOSAL_SOURCES])
+    expect([...WINDOW_KINDS]).toEqual([...EXPERIMENT_WINDOW_KINDS])
+    expect([...PROPOSAL_DECIDED_STATUSES]).toEqual(
+      TUNING_PROPOSAL_STATUSES.filter((status) => status !== "pending"),
+    )
   })
 })

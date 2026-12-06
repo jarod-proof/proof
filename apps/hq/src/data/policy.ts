@@ -12,18 +12,26 @@ import { createHash } from "node:crypto"
 
 import type { Database } from "@proof/db"
 import { AppError } from "@proof/errors"
-import { desc, eq, lt, sql } from "drizzle-orm"
+import { desc, eq, gte, lt, sql } from "drizzle-orm"
 
-import { autonomyPolicies, readinessAttestations, readinessResults } from "../db/schema"
+import {
+  autonomyPolicies,
+  experiments,
+  readinessAttestations,
+  readinessResults,
+} from "../db/schema"
 import {
   ATTEMPT_BOUNDS,
   DEFAULT_AFTER_MINUTES_BOUNDS,
+  GUARDRAIL_LIMIT_BOUNDS,
   HEADROOM_RESERVE_BOUNDS,
   MAX_DIFF_LINES_BOUNDS,
   MAX_NOTE_CHARS,
+  SYSTEM_SAVE_MAX_PATHS,
 } from "../policy/constants"
 import { DEFAULT_POLICY } from "../policy/defaults"
 import { diffPolicy } from "../policy/diff"
+import { DEFAULT_GUARDRAILS, GUARDRAIL_IDS } from "../policy/guardrails"
 import {
   computeUnlocks,
   effectiveStatus,
@@ -41,7 +49,9 @@ import type {
   UnlockRow,
   Violation,
 } from "../policy/types"
-import { parsePolicyShape, validatePolicy } from "../policy/validate"
+import { guardrailLimitInRange, parsePolicyShape, validatePolicy } from "../policy/validate"
+import { classifyChange, isSystemSavePath, valuesEqual } from "../policy/widening"
+import { LIVE_EXPERIMENT_STATUSES } from "../tuning/constants"
 import { auditPolicyRefusal, insertAuditRow, parseCursor } from "./policy-audit"
 import type { Tx } from "./work-items"
 
@@ -80,11 +90,15 @@ export class PolicyRefused extends Error {
 // ---- reading -----------------------------------------------------------------------------------
 
 /**
- * Keys a later phase added to the policy, with the value a config saved before it holds. EMPTY today
- * (the policy has the keys it was born with), and explicit on purpose: a generic fill from the
- * defaults would turn a stored `{}` into the defaults, which is the fall-back this file forbids.
+ * Keys a later phase added to the policy, with the value a config saved before it holds. Explicit on
+ * purpose: a generic fill from the defaults would turn a stored `{}` into the defaults, which is the
+ * fall-back this file forbids. A key is filled only when it is ABSENT: a stored `null` or a partial
+ * `guardrails` stays unreadable. Only reading fills a key; a save's input must carry it (the shape
+ * requires it), so a body from an older client can never reset a founder-tightened limit.
  */
-const ADDED_KEYS: readonly { path: readonly string[]; value: () => unknown }[] = []
+const ADDED_KEYS: readonly { path: readonly string[]; value: () => unknown }[] = [
+  { path: ["guardrails"], value: () => structuredClone(DEFAULT_GUARDRAILS) },
+]
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v)
@@ -116,7 +130,10 @@ function budgetsReadable(p: PolicyConfig): boolean {
     whole(p.attempts.timeoutMinutes, ATTEMPT_BOUNDS.timeoutMinutes) &&
     whole(p.headroomReservePercent, HEADROOM_RESERVE_BOUNDS) &&
     whole(p.autoMerge.maxDiffLines, MAX_DIFF_LINES_BOUNDS) &&
-    whole(p.flags.defaultAfterMinutes, DEFAULT_AFTER_MINUTES_BOUNDS)
+    whole(p.flags.defaultAfterMinutes, DEFAULT_AFTER_MINUTES_BOUNDS) &&
+    GUARDRAIL_IDS.every((id) =>
+      guardrailLimitInRange(p.guardrails[id].limit, GUARDRAIL_LIMIT_BOUNDS[id]),
+    )
   )
 }
 
@@ -277,7 +294,13 @@ export interface FounderSave {
   system?: never
 }
 
-/** The sweep's save (Phase 7 Task 1 builds it; no operation can build one). Named here, refused until then. */
+/**
+ * The tuning sweep's save: it narrows, or restores the paths of an experiment it ended. It carries no
+ * `founderId`, `baseVersion` or `policy`: inside the policy lock it builds the new config itself (the
+ * current one with only the listed leaves replaced), so a caller cannot widen by handing in a config.
+ * No operation builds one (`update_autonomy_policy` forwards no actor or system field), and only the
+ * sweep's data file may (a source scan pins it).
+ */
 export interface SystemSave {
   actor: { type: "system"; id: "system:tuning" }
   note: string
@@ -295,7 +318,9 @@ export interface SystemSave {
       }
 }
 
-const POLICY_LOCK = sql`select pg_advisory_xact_lock(hashtext('hq.autonomy_policy'))`
+/** The advisory lock every policy save takes first; the race tests name it to hold it. */
+export const POLICY_LOCK_KEY = "hq.autonomy_policy"
+const POLICY_LOCK = sql`select pg_advisory_xact_lock(hashtext(${POLICY_LOCK_KEY}))`
 
 const hasConstraint = (error: unknown, name: string): boolean => {
   for (let e: unknown = error, depth = 0; e && depth < 4; depth += 1) {
@@ -343,21 +368,26 @@ const staleError = (version: number, cause?: unknown) =>
   })
 
 /**
- * Save a policy as a new version (the founder form). One transaction under the policy advisory lock:
- * a stale `baseVersion` is CONFLICT (nothing else is written), the input is judged by
+ * Save a policy as a new version. The founder form (`FounderSave`): one transaction under the policy
+ * advisory lock: a stale `baseVersion` is CONFLICT (nothing else is written), the input is judged by
  * `validatePolicy` against `decisions` and the current readiness, nothing changed is BAD_REQUEST, and
  * the VALIDATED policy (never the input) is inserted as `current + 1` with a `policy_saved` row. A
  * refusal throws `PolicyRefused`; without `tx` this function audits it after its own rollback
  * (`auditPolicyRefusal`, which throws BAD_REQUEST); with `tx` the caller does, after its rollback.
+ *
+ * The system form (`SystemSave`) is `saveAsSystem`: it can only narrow or restore, it never audits
+ * a refusal (the caller does, after its own commit), and a founder input that carries an `actor` or
+ * `system` key is refused rather than read as a founder's.
  */
 export async function savePolicy(
   db: Database,
   input: FounderSave | SystemSave,
 ): Promise<{ version: number; changes: PolicyChange[] }> {
-  if (input.actor?.type === "system") {
-    throw new AppError("BAD_REQUEST", "The system form of a policy save is not built yet", {
-      hint: "Phase 7 adds it; no operation can reach it.",
-    })
+  // Decided on the keys, not on a value inside them: types are erased, so a malformed system form
+  // is refused by saveAsSystem and can never fall through to the founder path (and its audit).
+  const raw: Record<string, unknown> = { ...input }
+  if (raw.actor !== undefined || raw.system !== undefined) {
+    return saveAsSystem(db, input as SystemSave)
   }
   const save = input as FounderSave
   if (!Number.isInteger(save.baseVersion) || save.baseVersion < 0) {
@@ -454,6 +484,375 @@ export async function savePolicy(
     }
     throw error
   }
+}
+
+// ---- reading a path at a version ---------------------------------------------------------------
+
+const SYSTEM_ACTOR = { type: "system", id: "system:tuning" } as const
+
+function readAt(config: unknown, path: string): unknown {
+  let at: unknown = config
+  for (const key of path.split(".")) {
+    if (!isObject(at) || !Object.hasOwn(at, key)) return undefined
+    at = at[key]
+  }
+  return at
+}
+
+/** `config` with the leaf at `path` replaced; false when the path does not lead to a leaf. */
+function setAt(config: Record<string, unknown>, path: string, value: unknown): boolean {
+  const keys = path.split(".")
+  const last = keys.pop()
+  let at: unknown = config
+  for (const key of keys) {
+    if (!isObject(at) || !Object.hasOwn(at, key)) return false
+    at = at[key]
+  }
+  if (last === undefined || !isObject(at) || !Object.hasOwn(at, last)) return false
+  at[last] = value
+  return true
+}
+
+async function versionRow(db: Db, version: number): Promise<StoredVersion | null> {
+  const [row] = await db
+    .select()
+    .from(autonomyPolicies)
+    .where(eq(autonomyPolicies.version, version))
+    .limit(1)
+  return row ?? null
+}
+
+/** A stored version's config as it reads (a key added later filled), version 0 as the defaults. */
+const configOfVersion = (row: StoredVersion | null, version: number): unknown =>
+  version === 0 ? DEFAULT_POLICY : row ? fillAddedKeys(row.config) : undefined
+
+/**
+ * The value of the leaf `path` in version `version` (0 is the defaults, a stored version lacking a
+ * later key reads as the defaults for it); undefined when that version or that path does not exist.
+ */
+export async function policyValueAt(db: Db, version: number, path: string): Promise<unknown> {
+  if (!Number.isInteger(version) || version < 0) return undefined
+  const config = configOfVersion(version === 0 ? null : await versionRow(db, version), version)
+  return config === undefined ? undefined : readAt(config, path)
+}
+
+/** A change at `changed` touches `path` when it is that leaf or one on the way to it (the root "" is every path). */
+const touches = (changed: string, path: string): boolean =>
+  changed === "" ||
+  changed === path ||
+  changed.startsWith(`${path}.`) ||
+  path.startsWith(`${changed}.`)
+
+/**
+ * The versions after `afterVersion` whose diff (against the version just before them) contains the
+ * path, oldest first, with who saved each. A path changed and changed back appears twice.
+ */
+export async function policyPathHistory(
+  db: Db,
+  path: string,
+  afterVersion: number,
+): Promise<{ version: number; by: string }[]> {
+  const from = Math.max(Number.isInteger(afterVersion) ? afterVersion : 0, 0)
+  // The version at `from` is only the baseline of the first row after it.
+  const rows = await db
+    .select()
+    .from(autonomyPolicies)
+    .where(gte(autonomyPolicies.version, Math.max(from, 1)))
+    .orderBy(autonomyPolicies.version)
+  const out: { version: number; by: string }[] = []
+  let prior: unknown
+  const first = rows[0]
+  if (first && first.version > from) {
+    prior = configOfVersion(
+      first.version - 1 > 0 ? await versionRow(db, first.version - 1) : null,
+      first.version - 1,
+    )
+  }
+  for (const row of rows) {
+    const config = fillAddedKeys(row.config)
+    if (row.version > from) {
+      // A version or a predecessor that is missing or is not an object (a stored string or number,
+      // which a founder repairs with `replaceUnreadable`) cannot be compared leaf by leaf: it counts
+      // as touching EVERY path, as does the repair after it. `diffPolicy` records such a change at
+      // the root path "", which `touches` also treats as every path.
+      const opaque = !isObject(prior) || !isObject(config)
+      const [before, after] = [prior as PolicyConfig, config as PolicyConfig]
+      if (opaque || diffPolicy(before, after).some((c) => touches(c.path, path))) {
+        out.push({ version: row.version, by: row.createdBy })
+      }
+    }
+    prior = config
+  }
+  return out
+}
+
+// ---- the system form ---------------------------------------------------------------------------
+
+/** One invalid_shape violation naming the failed condition: no new refusal vocabulary exists. */
+const systemRefusal = (version: number | null, path: string, message: string): PolicyRefused =>
+  new PolicyRefused({
+    reason: null,
+    violations: [{ path, rule: "invalid_shape", message }],
+    ...(version === null ? {} : { version }),
+  })
+
+const SYSTEM_KEYS = new Set(["actor", "note", "decisions", "now", "tx", "system"])
+
+/** Checks the form at run time (types are erased): exactly what `SystemSave` declares, nothing else. */
+function checkSystemForm(input: SystemSave): { note: string } {
+  const raw: Record<string, unknown> = { ...input }
+  const refuse = (message: string) => systemRefusal(null, "system", message)
+  for (const key of Object.keys(raw)) {
+    if (raw[key] !== undefined && !SYSTEM_KEYS.has(key)) {
+      throw refuse(`A system save has no ${key} (it builds the policy itself)`)
+    }
+  }
+  const actor = raw.actor
+  if (
+    !isObject(actor) ||
+    Object.keys(actor).length !== 2 ||
+    actor.type !== SYSTEM_ACTOR.type ||
+    actor.id !== SYSTEM_ACTOR.id
+  ) {
+    throw refuse("A system save is made by system:tuning and nobody else")
+  }
+  if (!(input.now instanceof Date) || Number.isNaN(input.now.getTime())) {
+    throw refuse("A system save carries the time it is made")
+  }
+  const note = typeof input.note === "string" ? input.note.trim() : ""
+  if (note === "" || note.length > MAX_NOTE_CHARS) {
+    throw refuse(`A system save carries a note of 1 to ${MAX_NOTE_CHARS} characters`)
+  }
+  const system: unknown = raw.system
+  if (!isObject(system) || (system.kind !== "narrow" && system.kind !== "restore")) {
+    throw refuse("A system save is a narrow or a restore")
+  }
+  return { note }
+}
+
+/** What a verified system save will change: the leaves to set, each with the value it must hold now. */
+interface SystemPlan {
+  kind: "narrow" | "restore"
+  experimentId?: string
+  set: { path: string; current: unknown; value: unknown; applied?: unknown; original?: unknown }[]
+}
+
+function planNarrow(
+  system: Extract<SystemSave["system"], { kind: "narrow" }>,
+  readable: PolicyConfig,
+  version: number,
+): SystemPlan {
+  const changes: unknown = system.changes
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > SYSTEM_SAVE_MAX_PATHS) {
+    throw systemRefusal(
+      version,
+      "system.changes",
+      `A narrow names 1 to ${SYSTEM_SAVE_MAX_PATHS} paths`,
+    )
+  }
+  const seen = new Set<string>()
+  const set: SystemPlan["set"] = []
+  for (const change of changes as unknown[]) {
+    if (!isObject(change) || typeof change.path !== "string") {
+      throw systemRefusal(version, "system.changes", "A change is { path, before, after }")
+    }
+    const { path } = change
+    if (seen.has(path)) throw systemRefusal(version, path, `${path} is named twice`)
+    seen.add(path)
+    if (!isSystemSavePath(path)) {
+      throw systemRefusal(version, path, `${path} is not a setting the system may change`)
+    }
+    const current = readAt(readable, path)
+    if (!valuesEqual(current, change.before)) {
+      throw systemRefusal(version, path, `${path} is no longer what the change started from`)
+    }
+    if (classifyChange({ path, before: change.before, after: change.after }) !== "narrows") {
+      throw systemRefusal(version, path, `${path} would not be narrower: only a founder widens`)
+    }
+    set.push({ path, current, value: change.after })
+  }
+  return { kind: "narrow", set }
+}
+
+async function planRestore(
+  tx: Tx,
+  system: Extract<SystemSave["system"], { kind: "restore" }>,
+  readable: PolicyConfig,
+  version: number,
+): Promise<SystemPlan> {
+  const { experimentId, fromVersion, appliedVersion, paths } = system
+  const refuse = (path: string, message: string) => systemRefusal(version, path, message)
+  if (typeof experimentId !== "string" || experimentId.length < 1 || experimentId.length > 200) {
+    throw refuse("system.experimentId", "A restore names the experiment it ends")
+  }
+  if (
+    !Number.isInteger(fromVersion) ||
+    fromVersion < 0 ||
+    !Number.isInteger(appliedVersion) ||
+    appliedVersion !== fromVersion + 1
+  ) {
+    throw refuse("system.appliedVersion", "The applied version must be the one after fromVersion")
+  }
+  if (!Array.isArray(paths) || paths.length < 1 || paths.length > SYSTEM_SAVE_MAX_PATHS) {
+    throw refuse("system.paths", `A restore names 1 to ${SYSTEM_SAVE_MAX_PATHS} paths`)
+  }
+  const appliedRow = await versionRow(tx, appliedVersion)
+  const fromRow = fromVersion === 0 ? null : await versionRow(tx, fromVersion)
+  if (!appliedRow || (fromVersion > 0 && !fromRow)) {
+    throw refuse("system.appliedVersion", "The versions a restore names are not both stored")
+  }
+  if (appliedRow.createdBy.startsWith("system:")) {
+    throw refuse("system.appliedVersion", "The applied version was not made by a founder")
+  }
+  const fromConfig = configOfVersion(fromRow, fromVersion)
+  const appliedConfig = configOfVersion(appliedRow, appliedVersion)
+  const seen = new Set<string>()
+  const set: SystemPlan["set"] = []
+  for (const path of paths as unknown[]) {
+    if (typeof path !== "string" || !isSystemSavePath(path)) {
+      throw refuse("system.paths", `${String(path)} is not a setting the system may change`)
+    }
+    if (seen.has(path)) throw refuse(path, `${path} is named twice`)
+    seen.add(path)
+    const original = readAt(fromConfig, path)
+    const applied = readAt(appliedConfig, path)
+    if (original === undefined || applied === undefined || valuesEqual(original, applied)) {
+      throw refuse(path, `${path} did not change in the applied version`)
+    }
+    // A version after the applied one that touches the path, a founder's or a restore's and back
+    // again, means the current value is no longer what the experiment set.
+    const later = await policyPathHistory(tx, path, appliedVersion)
+    if (later.length > 0) {
+      throw refuse(path, `${path} was changed again in version ${later[0]?.version}`)
+    }
+    const current = readAt(readable, path)
+    if (!valuesEqual(current, applied)) {
+      throw refuse(path, `${path} is not what the applied version set`)
+    }
+    set.push({ path, current, value: original, applied, original })
+  }
+
+  // The versions alone cannot tell an experiment's save from any other founder save, so the restore
+  // also needs the live row the sweep says it is ending: the experiment's own status, versions,
+  // paths and stored values. Last, so every refusal above keeps its own message.
+  const [exp] = await tx.select().from(experiments).where(eq(experiments.id, experimentId))
+  if (!exp) throw refuse("system.experimentId", "No experiment has that id")
+  if (!LIVE_EXPERIMENT_STATUSES.some((s) => s === exp.status)) {
+    throw refuse(
+      "system.experimentId",
+      `That experiment is ${exp.status}: only a live one can be restored`,
+    )
+  }
+  if (exp.baseVersion !== fromVersion || exp.appliedVersion !== appliedVersion) {
+    throw refuse(
+      "system.appliedVersion",
+      "The experiment's versions are not the ones named by the restore",
+    )
+  }
+  for (const { path, applied, original } of set) {
+    const change = exp.changes.find((c) => c.path === path)
+    if (!change) throw refuse(path, `${path} is not one of the experiment's paths`)
+    if (!valuesEqual(change.after, applied)) {
+      throw refuse(path, `${path}: the experiment's stored after differs from the applied version`)
+    }
+    if (!valuesEqual(change.before, original)) {
+      throw refuse(
+        path,
+        `${path}: the experiment's stored before differs from the version it restores to`,
+      )
+    }
+  }
+  return { kind: "restore", experimentId, set }
+}
+
+/**
+ * The system form of `savePolicy`: one transaction under the policy lock, the config built here
+ * from the current one with only the listed leaves replaced (never from the caller), then judged by
+ * `validatePolicy` like a founder's save. A refusal is a `PolicyRefused` thrown before any write and
+ * never audited here (with or without `tx`): the caller audits it after its own commit or rollback.
+ * A narrow needs every path in `SYSTEM_SAVE_PATHS`, `classifyChange` saying `narrows` and the current
+ * value equal to `before`. A restore needs the policy versions to say that the path was last set by
+ * the founder version `appliedVersion` (= `fromVersion + 1`) and not touched since, then sets it
+ * back to its value at `fromVersion`. The restore also reads the live `experiments` row it names
+ * (status, base and applied version, paths, each `before` and `after`), because versions alone cannot
+ * tell an experiment's save from any other founder save: a founder's own newest save is never undone.
+ */
+async function saveAsSystem(
+  db: Database,
+  input: SystemSave,
+): Promise<{ version: number; changes: PolicyChange[] }> {
+  const { note } = checkSystemForm(input)
+  const system = input.system
+
+  const run = async (tx: Tx) => {
+    await tx.execute(POLICY_LOCK)
+    const current = await newestVersion(tx)
+    const version = current?.version ?? 0
+    const readable = !current
+      ? structuredClone(DEFAULT_POLICY)
+      : current.version > 0
+        ? readableConfig(current.config)
+        : null
+    if (!readable) {
+      throw systemRefusal(
+        version,
+        "system",
+        "The stored policy does not read: a founder repairs it",
+      )
+    }
+    const plan =
+      system.kind === "narrow"
+        ? planNarrow(system, readable, version)
+        : await planRestore(tx, system, readable, version)
+
+    const next: Record<string, unknown> = { ...structuredClone(readable) }
+    for (const { path, value } of plan.set) {
+      if (!setAt(next, path, structuredClone(value))) {
+        throw systemRefusal(version, path, `${path} is not a setting of the policy`)
+      }
+    }
+    const unlocks = await loadUnlocks(tx, input.decisions, input.now)
+    const checked = validatePolicy(next, { decisions: input.decisions, unlocks })
+    if (!checked.ok) {
+      throw new PolicyRefused({ reason: null, violations: checked.violations, version })
+    }
+    // The diff is exactly the listed leaves, each really changed: nothing else moved, nothing is a no-op.
+    const changes = diffPolicy(readable, checked.policy)
+    const named = plan.set.map((s) => s.path).sort()
+    if (
+      changes.length !== named.length ||
+      !changes.every((c, i) => c.path === named[i]) ||
+      changes.some(
+        (c) => !plan.set.some((s) => s.path === c.path && valuesEqual(s.current, c.before)),
+      )
+    ) {
+      throw systemRefusal(version, "system", "The save would change more or less than it names")
+    }
+    const nextVersion = Math.max(version + 1, 1)
+    await insertPolicyVersion(tx, {
+      version: nextVersion,
+      config: checked.policy,
+      createdAt: input.now,
+      createdBy: SYSTEM_ACTOR.id,
+      note,
+    })
+    await insertAuditRow(tx, {
+      kind: "policy_saved",
+      actorType: "system",
+      actorId: SYSTEM_ACTOR.id,
+      message: note,
+      detail: {
+        system: plan.kind,
+        ...(plan.experimentId === undefined ? {} : { experimentId: plan.experimentId }),
+        paths: changes.map((c) => c.path),
+      },
+      policyVersion: nextVersion,
+      now: input.now,
+    })
+    return { version: nextVersion, changes }
+  }
+
+  return input.tx ? run(input.tx) : db.transaction(run)
 }
 
 // ---- the change log ----------------------------------------------------------------------------

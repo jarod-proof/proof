@@ -5,6 +5,7 @@ import { SIGNAL_CLASSES } from "./constants"
 import { DEFAULT_POLICY } from "./defaults"
 import { FOUNDER_DECISIONS } from "./founder-decisions"
 import { matchesGlob } from "./glob"
+import { DEFAULT_GUARDRAILS, guardrailsOf } from "./guardrails"
 import { tierOf } from "./tiers"
 import type { FounderDecisions, PolicyConfig, UnlockRow } from "./types"
 import { parsePolicyShape, POLICY_SHAPE, validatePolicy } from "./validate"
@@ -29,6 +30,27 @@ const PINNED_KEYS = [
   "flags.autoMergeByPolicy",
   "flags.defaultAfterMinutes",
   "flags.defaultAfterTimeout",
+  "guardrails",
+  "guardrails.attemptsPerFix",
+  "guardrails.attemptsPerFix.direction",
+  "guardrails.attemptsPerFix.kind",
+  "guardrails.attemptsPerFix.limit",
+  "guardrails.changeFailRate",
+  "guardrails.changeFailRate.direction",
+  "guardrails.changeFailRate.kind",
+  "guardrails.changeFailRate.limit",
+  "guardrails.failedRecovery",
+  "guardrails.failedRecovery.direction",
+  "guardrails.failedRecovery.kind",
+  "guardrails.failedRecovery.limit",
+  "guardrails.reworkRate",
+  "guardrails.reworkRate.direction",
+  "guardrails.reworkRate.kind",
+  "guardrails.reworkRate.limit",
+  "guardrails.stillResolved24h",
+  "guardrails.stillResolved24h.direction",
+  "guardrails.stillResolved24h.kind",
+  "guardrails.stillResolved24h.limit",
   "headroomReservePercent",
   "notifications",
   "notifications.everything_else",
@@ -421,7 +443,7 @@ describe("validatePolicy and unknown keys", () => {
   it("the schema's key set is pinned and holds no key matching /usd|cap|grant|money|budgetUsd/i", () => {
     // Walk the schema itself, not a policy: a key added to the tree (even an optional one) shows here.
     const keys = new Set<string>()
-    const LEAVES = new Set(["string", "number", "boolean", "enum"])
+    const LEAVES = new Set(["string", "number", "boolean", "enum", "literal"])
     const walk = (schema: z.core.$ZodType, prefix: string) => {
       const type = schema._zod.def.type
       if (schema instanceof z.ZodObject) {
@@ -620,5 +642,123 @@ describe("parsePolicyShape", () => {
         }),
       ),
     ).toEqual({ ok: false })
+  })
+})
+
+describe("guardrails in the policy", () => {
+  const GUARDRAILS = [
+    "changeFailRate",
+    "reworkRate",
+    "failedRecovery",
+    "attemptsPerFix",
+    "stillResolved24h",
+  ]
+  const withLimit = (id: string, limit: unknown) =>
+    mutated((c) => {
+      ;(c.guardrails as unknown as Record<string, { limit: unknown }>)[id]!.limit = limit
+    })
+
+  it("guardrails is a key with exactly changeFailRate, reworkRate, failedRecovery, attemptsPerFix, stillResolved24h and no name matches /usd|cap|grant|money/i", () => {
+    expect(Object.keys(DEFAULT_POLICY.guardrails).sort()).toEqual([...GUARDRAILS].sort())
+    expect(Object.keys(POLICY_SHAPE.shape)).toContain("guardrails")
+    for (const id of GUARDRAILS) expect(id).not.toMatch(/usd|cap|grant|money/i)
+    expect(DEFAULT_POLICY.guardrails).toEqual({
+      changeFailRate: { kind: "guardrail", direction: "max", limit: 10 },
+      reworkRate: { kind: "guardrail", direction: "max", limit: 10 },
+      failedRecovery: { kind: "target", direction: "max", limit: 15 },
+      attemptsPerFix: { kind: "target", direction: "max", limit: 1.5 },
+      stillResolved24h: { kind: "guardrail", direction: "min", limit: 85 },
+    })
+  })
+
+  it("changeFailRate limit 10 passes; limit -1, 101 and a string fail budget_out_of_range or invalid_shape", () => {
+    expect(violationsOf(withLimit("changeFailRate", 10), shipped)).toBeNull()
+    expect(violationsOf(withLimit("changeFailRate", -1), shipped)).toEqual([
+      { path: "guardrails.changeFailRate.limit", rule: "budget_out_of_range" },
+    ])
+    expect(violationsOf(withLimit("changeFailRate", 101), shipped)).toEqual([
+      { path: "guardrails.changeFailRate.limit", rule: "budget_out_of_range" },
+    ])
+    expect(violationsOf(withLimit("changeFailRate", "10"), shipped)).toEqual([
+      { path: "guardrails.changeFailRate.limit", rule: "invalid_shape" },
+    ])
+  })
+
+  it("each limit has its own bounds, a limit need not be a whole number, and the edges are inside", () => {
+    const cases: [string, number, number][] = [
+      ["changeFailRate", 0, 100],
+      ["reworkRate", 0, 100],
+      ["stillResolved24h", 0, 100],
+      ["failedRecovery", 0, 10080],
+      ["attemptsPerFix", 0, 10],
+    ]
+    for (const [id, lo, hi] of cases) {
+      expect(violationsOf(withLimit(id, lo), shipped), `${id} ${lo}`).toBeNull()
+      expect(violationsOf(withLimit(id, hi), shipped), `${id} ${hi}`).toBeNull()
+      expect(violationsOf(withLimit(id, hi + 0.5), shipped), `${id} above`).toEqual([
+        { path: `guardrails.${id}.limit`, rule: "budget_out_of_range" },
+      ])
+      expect(violationsOf(withLimit(id, lo - 0.5), shipped), `${id} below`).toEqual([
+        { path: `guardrails.${id}.limit`, rule: "budget_out_of_range" },
+      ])
+    }
+    expect(violationsOf(withLimit("attemptsPerFix", 1.25), shipped)).toBeNull()
+    // JSON cannot carry these, but a caller in process could pass them
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(violationsOf(withLimit("changeFailRate", bad), shipped)).not.toBeNull()
+    }
+  })
+
+  it("kind and direction are pinned per id: a flipped direction or kind is invalid_shape", () => {
+    const flip = (id: string, key: "kind" | "direction", value: string) =>
+      mutated((c) => {
+        ;(c.guardrails as unknown as Record<string, Record<string, string>>)[id]![key] = value
+      })
+    expect(violationsOf(flip("changeFailRate", "direction", "min"), shipped)).toEqual([
+      { path: "guardrails.changeFailRate.direction", rule: "invalid_shape" },
+    ])
+    expect(violationsOf(flip("stillResolved24h", "direction", "max"), shipped)).toEqual([
+      { path: "guardrails.stillResolved24h.direction", rule: "invalid_shape" },
+    ])
+    expect(violationsOf(flip("reworkRate", "kind", "target"), shipped)).toEqual([
+      { path: "guardrails.reworkRate.kind", rule: "invalid_shape" },
+    ])
+  })
+
+  it("guardrailsOf returns the policy's own guardrails, or a clone of the defaults (never the shared default) when the key is absent", () => {
+    const tightened = mutated((c) => void (c.guardrails.changeFailRate.limit = 5))
+    expect(guardrailsOf(tightened).changeFailRate.limit).toBe(5)
+    const absent = guardrailsOf({})
+    expect(absent).toEqual(DEFAULT_GUARDRAILS)
+    expect(absent).not.toBe(DEFAULT_GUARDRAILS)
+    absent.changeFailRate.limit = 1
+    expect(DEFAULT_GUARDRAILS.changeFailRate.limit).toBe(10)
+  })
+
+  it("an unknown guardrail id (or key inside one) is unknown_key", () => {
+    const extra = clone() as unknown as { guardrails: Record<string, unknown> }
+    extra.guardrails.budgetUsd = { kind: "guardrail", direction: "max", limit: 1 }
+    expect(violationsOf(extra, shipped)).toEqual([
+      { path: "guardrails.budgetUsd", rule: "unknown_key" },
+    ])
+    const inner = clone() as unknown as { guardrails: Record<string, Record<string, unknown>> }
+    inner.guardrails.changeFailRate!.extra = 1
+    expect(violationsOf(inner, shipped)).toEqual([
+      { path: "guardrails.changeFailRate.extra", rule: "unknown_key" },
+    ])
+  })
+
+  it("a body without guardrails (or with one missing, or null) is invalid_shape and never read as the defaults", () => {
+    const { guardrails: _dropped, ...without } = clone()
+    expect(violationsOf(without, shipped)).toEqual([{ path: "guardrails", rule: "invalid_shape" }])
+    expect(violationsOf({ ...clone(), guardrails: null }, shipped)).toEqual([
+      { path: "guardrails", rule: "invalid_shape" },
+    ])
+    const partial = clone() as unknown as { guardrails: Record<string, unknown> }
+    delete partial.guardrails.reworkRate
+    expect(violationsOf(partial, shipped)).toEqual([
+      { path: "guardrails.reworkRate", rule: "invalid_shape" },
+    ])
+    expect(parsePolicyShape(without).ok).toBe(false)
   })
 })

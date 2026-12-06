@@ -13,14 +13,18 @@ export const STATUS_POLL_MS = 30_000
 
 /**
  * What waits for a founder on Approvals: the pending proposals, what the pipeline waits on
- * (`work.needsYou`) and the designs that wait for them (`designs.waitingForYou`). `work` is null
- * before hq's work tables exist and `work` and `designs` are absent from an older hq: each counts
- * 0, so the badge is whatever hq does report. Nothing before the first read.
+ * (`work.needsYou`), the designs that wait for them (`designs.waitingForYou`) and what Tuning waits
+ * on (`tuning.waitingForYou`). `work` is null before hq's work tables exist and `work`, `designs`
+ * and `tuning` are absent from an older hq: each counts 0, so the badge is whatever hq does report.
+ * Nothing before the first read.
  */
 function approvalsBadge(status: FactoryStatus | undefined): number | undefined {
   return status === undefined
     ? undefined
-    : status.pendingProposals + (status.work?.needsYou ?? 0) + (status.designs?.waitingForYou ?? 0)
+    : status.pendingProposals +
+        (status.work?.needsYou ?? 0) +
+        (status.designs?.waitingForYou ?? 0) +
+        (status.tuning?.waitingForYou ?? 0)
 }
 
 /**

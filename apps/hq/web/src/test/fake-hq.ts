@@ -15,13 +15,24 @@ import type {
   PolicyChangeView,
   Proposal,
   ReadinessView,
+  SdlcView,
   SessionUser,
+  TuningView,
   SpecDetail,
   WorkBoard,
   WorkItemDetail,
 } from "../api/schemas"
 import { autonomyRoutes, isAutonomyPath } from "./fake-autonomy"
 import { designRoutes, designsWaitingOf, isUnroutedDesignPath } from "./fake-designs"
+import type { SdlcRange } from "../../../src/metrics/constants"
+import { isSdlcRange, sdlcStrict } from "./fake-sdlc"
+import {
+  enforcementViewOf,
+  isUnroutedTuningPath,
+  tuningRoutes,
+  tuningWaitingOf,
+} from "./fake-tuning"
+import type { ReplayItem } from "../../../src/tuning/replay"
 import { intentCountsOf, intentRoutes, isUnroutedIntentPath } from "./fake-intent"
 import { isWorkPath, workCountsOf, workRoutes } from "./fake-work"
 import {
@@ -33,7 +44,9 @@ import {
   goalsFixture,
   policyFixture,
   readinessFixture,
+  sdlcByRangeFixture,
   specsFixture,
+  emptyTuningFixture,
   workBoardFixture,
   workItemsFixture,
 } from "./fixtures"
@@ -101,6 +114,37 @@ export interface FakeHqState {
   designRevisions: Record<string, string | null>
   /** What `get_readiness` answers; an attestation, a probe request and a setup change it. */
   readiness: ReadinessView
+  /**
+   * What `get_sdlc` answers for each range. A fixture hq's own schema, key set or shape would
+   * refuse is a FakeHqError, as for every other read.
+   */
+  sdlc: Record<SdlcRange, SdlcView>
+  /**
+   * What `get_tuning` answers. A create, a decision and a promotion change it, the policy (through
+   * the autonomy fake's own save), the status count `tuning.waitingForYou` and the change log
+   * together; a fixture hq's own schema, key set or coherence would refuse is a FakeHqError. The
+   * default is a fresh hq: no experiments, no proposals, the ladder at Observe.
+   */
+  tuning: TuningView
+  /**
+   * What the fake needs to revert or conflict an experiment and the view does not carry: the changes
+   * (path, before, after) it saved and the policy versions it applied and ended at. A live
+   * experiment in `tuning` without a record here is a FakeHqError.
+   */
+  tuningExperiments: Record<
+    string,
+    {
+      changes: { path: string; before: unknown; after: unknown }[]
+      appliedVersion: number | null
+      endedVersion: number | null
+    }
+  >
+  /** Proposals a founder decided: they leave `tuning.proposals` and a second decision is 409. */
+  tuningDecidedProposals: Record<string, "accepted" | "declined">
+  /** The next experiment number hq's identity column would hand out (a refused create burns one). */
+  tuningNextNumber: number
+  /** The recorded items a replay runs over (none by default: an hq with no history). */
+  replayItems: ReplayItem[]
   /** `list_policy_changes`, newest first. */
   policyChanges: PolicyChangeView[]
   /** `list_policy_audit`, newest first. */
@@ -182,6 +226,8 @@ const factoryStatusStrict = z.strictObject({
   }),
   // Designs: always sent too (how many are in review, waiting for a founder).
   designs: z.strictObject({ waitingForYou: z.number().int().min(0) }),
+  // Tuning (Phase 7): always sent too (experiments waiting for a founder plus pending promotions).
+  tuning: z.strictObject({ waitingForYou: z.number().int().min(0) }),
 })
 
 // get_digest's reply, as hq builds it: exactly these keys. `pipeline` is hq's own schema (strict at
@@ -319,6 +365,7 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
       autonomy: { paused: autonomy.pause.paused },
       intent: { ...intentCountsOf(goals, specs), pickup: "ask" },
       designs: { waitingForYou: designsWaitingOf(designs) },
+      tuning: { waitingForYou: tuningWaitingOf(initial.tuning ?? emptyTuningFixture()) },
     }),
     digest: digestFixture(),
     policy: policyFixture(),
@@ -332,6 +379,12 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     autonomy,
     autonomyUnreadable: null,
     readiness: readinessFixture(),
+    sdlc: sdlcByRangeFixture(),
+    tuning: emptyTuningFixture(),
+    tuningExperiments: {},
+    tuningDecidedProposals: {},
+    tuningNextNumber: 1,
+    replayItems: [],
     policyChanges: [],
     audit: [],
     mergeVerdicts: {},
@@ -352,6 +405,14 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     throw error
   }
   strictFactoryStatus(false)
+  for (const range of ["24h", "7d", "30d"] as const) {
+    const parsed = sdlcStrict.safeParse(state.sdlc[range])
+    if (!parsed.success || parsed.data.range !== range) {
+      throw new FakeHqError(
+        `sdlc ${range} is not what hq returns: ${parsed.success ? "wrong range" : parsed.error.message}`,
+      )
+    }
+  }
   const work = workRoutes({
     state,
     json,
@@ -385,6 +446,18 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     if (record) fakeViolations.push(error)
     throw error
   }
+  function sdlcReply(search: URLSearchParams): Response {
+    // get_sdlc's input: exactly one of 24h, 7d, 30d, and nothing else.
+    const range = search.get("range")
+    if (!isSdlcRange(range)) return appError(400, "BAD_REQUEST", "Invalid input")
+    const parsed = sdlcStrict.safeParse(state.sdlc[range])
+    if (!parsed.success) {
+      const error = new FakeHqError(`sdlc is not what hq returns: ${parsed.error.message}`)
+      fakeViolations.push(error)
+      throw error
+    }
+    return json(200, parsed.data)
+  }
   const clock = fakeClock(() => state.factoryStatus.now)
   /** The counts the status carries after a goal, a spec, an item or a design changed. */
   const sync = () => {
@@ -395,6 +468,7 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
         ? { intent: { ...status.intent, ...intentCountsOf(state.goals, state.specs) } }
         : {}),
       ...(status.designs ? { designs: { waitingForYou: designsWaitingOf(state.designs) } } : {}),
+      ...(status.tuning ? { tuning: { waitingForYou: tuningWaitingOf(state.tuning) } } : {}),
     }
   }
   const intentApi = intentRoutes({
@@ -414,6 +488,29 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
   intentApi.strict(false)
   const designsApi = designRoutes({ state, json, appError, fail, clock, sync })
   designsApi.strict(false)
+  if (!initial.tuning) {
+    const { experimentPaths, enforced } = enforcementViewOf(state)
+    state.tuning = {
+      ...state.tuning,
+      experimentPaths,
+      ladder: state.tuning.ladder.map((row) => ({ ...row, enforced })),
+    }
+  }
+  const tuningApi = tuningRoutes({
+    state,
+    json,
+    appError,
+    fail,
+    clock,
+    sync,
+    // The experiment's and the promotion's policy saves are the founder's own: the autonomy fake's.
+    savePolicy: (body) => {
+      const route = autonomyApi.match("POST", "/v1/autonomy/policy")
+      if (!route) throw new FakeHqError("the autonomy fake has no save route")
+      return route.run(new URLSearchParams(), body)
+    },
+  })
+  tuningApi.strict(false)
 
   /**
    * An Origin from another site. An absent one passes on purpose: the fake stands in for the
@@ -573,15 +670,35 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
       "/v1/factory/status": () => json(200, strictFactoryStatus(true)),
       "/v1/digest": () => digestReply(search),
       "/v1/policy": () => json(200, state.policy),
+      "/v1/sdlc": () => sdlcReply(search),
     }
     const read = method === "GET" ? reads[path] : undefined
     const isDecision = method === "POST" && decision !== null
     const autonomyRoute = autonomyApi.match(method, path)
     const intentRoute = autonomyRoute ? null : intentApi.match(method, path)
     const designRoute = autonomyRoute || intentRoute ? null : designsApi.match(method, path)
-    const workRoute = autonomyRoute || intentRoute || designRoute ? null : work.match(method, path)
+    const tuningRoute =
+      autonomyRoute || intentRoute || designRoute ? null : tuningApi.match(method, path)
+    const workRoute =
+      autonomyRoute || intentRoute || designRoute || tuningRoute ? null : work.match(method, path)
     // An unknown path or method is a 404 before anything asks who is calling.
-    if (!read && !isDecision && !workRoute && !autonomyRoute && !intentRoute && !designRoute) {
+    if (
+      !read &&
+      !isDecision &&
+      !workRoute &&
+      !autonomyRoute &&
+      !intentRoute &&
+      !designRoute &&
+      !tuningRoute
+    ) {
+      // run_tuner and run_experiment_sweep are the agent's: the app has no client method for them.
+      if (isUnroutedTuningPath(method, path)) {
+        fakeViolations.push(
+          new FakeHqError(
+            `the app called ${method} ${path}, a tuning path the fake has no route for`,
+          ),
+        )
+      }
       // The intent and design operations the app has no client method for (get_goal, update_goal,
       // edit_spec, the agent's refinement and design operations): calling one is a bug in the app.
       if (isUnroutedIntentPath(method, path) || isUnroutedDesignPath(method, path)) {
@@ -641,6 +758,7 @@ export function createFakeHq(initial: Partial<FakeHqState> = {}): FakeHq {
     if (autonomyRoute) return autonomyRoute.run(search, body as Record<string, unknown>)
     if (intentRoute) return intentRoute.run(search, body as Record<string, unknown>)
     if (designRoute) return designRoute.run(search, body as Record<string, unknown>)
+    if (tuningRoute) return tuningRoute.run(search, body as Record<string, unknown>)
     if (workRoute) return workRoute.run(search, body as Record<string, unknown>)
     if (read) return read()
     return decide(decodeURIComponent(decision?.[1] ?? ""), body as Record<string, unknown>)

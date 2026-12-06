@@ -15,7 +15,9 @@ import {
   readinessResults,
 } from "../db/schema"
 import { DEFAULT_POLICY } from "../policy/defaults"
+import { diffPolicy } from "../policy/diff"
 import { FOUNDER_DECISIONS } from "../policy/founder-decisions"
+import { DEFAULT_GUARDRAILS } from "../policy/guardrails"
 import type { FounderDecisions, PolicyConfig } from "../policy/types"
 import { validatePolicy } from "../policy/validate"
 import { createHqTestDb } from "../testing"
@@ -35,8 +37,9 @@ import {
   PolicyRefused,
   PolicyUnreadable,
   readPolicy,
+  policyPathHistory,
+  policyValueAt,
   savePolicy,
-  type SystemSave,
 } from "./policy"
 
 const T0 = new Date("2026-11-17T12:00:00Z")
@@ -286,22 +289,6 @@ describe("readPolicy and savePolicy", () => {
     expect(e.message).toMatch(/^Policy refused: autonomy\.github_issue: /)
   })
 
-  it("savePolicy with a system input (actor.type system) throws and writes no version and no audit row", async () => {
-    const before = { versions: await versions(test.db), audit: (await allAudit(test.db)).length }
-    const system: SystemSave = {
-      actor: { type: "system", id: "system:tuning" },
-      note: "narrowing",
-      decisions: FOUNDER_DECISIONS,
-      now: T0,
-      system: { kind: "narrow", changes: [] },
-    }
-    const e = await caught(savePolicy(test.db, system))
-    expect(e).toBeInstanceOf(Error)
-    expect({ versions: await versions(test.db), audit: (await allAudit(test.db)).length }).toEqual(
-      before,
-    )
-  })
-
   it("a PolicyRefused thrown from savePolicy({ tx }) and passed to auditPolicyRefusal after the caller's rollback leaves one policy_refused row (not action_refused) and BAD_REQUEST 'Policy refused: ...'", async () => {
     const version = (await readPolicy(test.db)).version
     const refusedBefore = (await refusedRows(test.db)).length
@@ -339,6 +326,101 @@ describe("readPolicy and savePolicy", () => {
       (await test.db.select().from(policyAudit).where(eq(policyAudit.kind, "action_refused")))
         .length,
     ).toBe(actionBefore)
+  })
+
+  it("with a tx, a refused founder save (autonomy.sentry auto_merge) throws PolicyRefused before any write, writes no audit row itself, and the transaction stays usable: a later insert in the same tx commits", async () => {
+    const version = (await readPolicy(test.db)).version
+    const audit = (await allAudit(test.db)).length
+    const marker = await test.db.transaction(async (tx) => {
+      const refused = await caught(
+        savePolicy(test.db, {
+          baseVersion: version,
+          policy: withLevel({ sentry: "auto_merge" }),
+          founderId: FOUNDER,
+          decisions: FOUNDER_DECISIONS,
+          now: T0,
+          tx,
+        }),
+      )
+      expect(refused).toBeInstanceOf(PolicyRefused)
+      // nothing was written and the audit was not touched inside the caller's transaction
+      expect(await versions(tx)).toBe(version)
+      expect((await allAudit(tx)).length).toBe(audit)
+      // the transaction is not aborted: this insert and a following valid save both go through
+      await tx.insert(policyAudit).values({
+        kind: "policy_saved",
+        actorType: "founder",
+        actorId: FOUNDER,
+        message: "marker",
+        at: T0,
+      })
+      const later = withLevel({})
+      later.attempts.perDay = 41
+      return savePolicy(test.db, {
+        baseVersion: version,
+        policy: later,
+        founderId: FOUNDER,
+        decisions: FOUNDER_DECISIONS,
+        now: T0,
+        tx,
+      })
+    })
+    expect(marker.version).toBe(version + 1)
+    expect((await readPolicy(test.db)).version).toBe(version + 1)
+    expect((await allAudit(test.db)).filter((r) => r.message === "marker")).toHaveLength(1)
+  })
+
+  it("the refusal of savePolicy({ tx }), audited by the caller after its rollback, leaves one policy_refused row with the founder as actor and the same message and hint as the founder form without tx", async () => {
+    const db = await createHqTestDb()
+    try {
+      const body = withLevel({ sentry: "auto_merge" })
+      // the founder form without a tx audits its own refusal and throws
+      const direct = (await caught(save(db.db, 0, body))) as AppError
+      expect(direct.code).toBe("BAD_REQUEST")
+      const [directRow] = await refusedRows(db.db)
+      expect(await refusedRows(db.db)).toHaveLength(1)
+      // the tx form throws PolicyRefused after its rollback; the caller maps it with the helper
+      let refused: PolicyRefused | null = null
+      try {
+        await db.db.transaction((tx) =>
+          savePolicy(db.db, {
+            baseVersion: 0,
+            policy: body,
+            founderId: FOUNDER,
+            decisions: FOUNDER_DECISIONS,
+            now: T0,
+            tx,
+          }),
+        )
+      } catch (e) {
+        if (e instanceof PolicyRefused) refused = e
+        else throw e
+      }
+      expect(refused).toBeInstanceOf(PolicyRefused)
+      expect(await refusedRows(db.db)).toHaveLength(1) // nothing audited by savePolicy itself
+      const mapped = (await caught(
+        auditPolicyRefusal(db.db, refused as PolicyRefused, {
+          type: "founder",
+          id: FOUNDER,
+        }),
+      )) as AppError
+      const rows = await refusedRows(db.db)
+      expect(rows).toHaveLength(2)
+      expect(rows[1]).toMatchObject({
+        kind: "policy_refused",
+        actorType: "founder",
+        actorId: FOUNDER,
+      })
+      expect(rows[1]?.actorType).toBe(directRow?.actorType)
+      expect(mapped.code).toBe("BAD_REQUEST")
+      expect(mapped.message).toBe(direct.message)
+      expect(mapped.message).toMatch(/^Policy refused: autonomy\.sentry: /)
+      expect(mapped.hint).toBe(direct.hint)
+      expect(mapped.hint).toBeTruthy()
+      expect(await versions(db.db)).toBe(0)
+    } finally {
+      await db.close()
+    }
   })
 
   it("savePolicy({ tx }) saves inside the caller's transaction and the policy_saved row goes with it", async () => {
@@ -486,6 +568,179 @@ describe("readPolicy and savePolicy", () => {
   })
 })
 
+describe("guardrails in the stored policy", () => {
+  const GUARDRAILS_FREE = (p: PolicyConfig): unknown => {
+    const { guardrails: _g, ...rest } = p
+    return rest
+  }
+  const withLimit = (p: PolicyConfig, id: keyof PolicyConfig["guardrails"], limit: number) => ({
+    ...p,
+    guardrails: { ...p.guardrails, [id]: { ...p.guardrails[id], limit } },
+  })
+
+  it("a founder save changing guardrails.changeFailRate.limit 10 to 15 is version +1 with that diff", async () => {
+    const test = await createHqTestDb()
+    try {
+      const saved = await save(test.db, 0, withLimit(DEFAULT_POLICY, "changeFailRate", 15))
+      expect(saved).toEqual({
+        version: 1,
+        changes: [{ path: "guardrails.changeFailRate.limit", before: 10, after: 15 }],
+      })
+      expect((await readPolicy(test.db)).policy.guardrails.changeFailRate.limit).toBe(15)
+    } finally {
+      await test.close()
+    }
+  })
+
+  it("a stored config without guardrails reads as DEFAULT_GUARDRAILS and diffPolicy against the same config with defaults is empty", async () => {
+    const test = await createHqTestDb()
+    try {
+      await test.db.transaction((tx) =>
+        insertPolicyVersion(tx, {
+          version: 1,
+          config: GUARDRAILS_FREE(withLevel({ sentry: "open_pr" })) as PolicyConfig,
+          createdAt: T0,
+          createdBy: FOUNDER,
+          note: null,
+        }),
+      )
+      const read = await readPolicy(test.db)
+      expect(read.policy.guardrails).toEqual(DEFAULT_GUARDRAILS)
+      expect(read.policy.guardrails).not.toBe(DEFAULT_GUARDRAILS)
+      expect(diffPolicy(read.policy, withLevel({ sentry: "open_pr" }))).toEqual([])
+      // the change log's version 1 diff shows the level only, never the filled-in guardrails
+      const log = await listPolicyChanges(test.db)
+      expect(log.changes[0]?.changes).toEqual([
+        { path: "autonomy.sentry", before: "observe", after: "open_pr" },
+      ])
+      // and a save over it starts from those defaults: only what the founder changed is a diff
+      const next = await save(test.db, 1, withLimit(read.policy, "reworkRate", 8))
+      expect(next.changes).toEqual([{ path: "guardrails.reworkRate.limit", before: 10, after: 8 }])
+    } finally {
+      await test.close()
+    }
+  })
+
+  it("a body without guardrails is refused invalid_shape and can never reset a tightened limit: the stored limit stays", async () => {
+    const test = await createHqTestDb()
+    try {
+      await save(test.db, 0, withLimit(DEFAULT_POLICY, "changeFailRate", 5))
+      const stored = (await readPolicy(test.db)).policy
+      expect(stored.guardrails.changeFailRate.limit).toBe(5)
+      // the old client's body: the stored policy minus the key, with a real change in it
+      const body = GUARDRAILS_FREE({ ...stored, attempts: { ...stored.attempts, perDay: 30 } })
+      const e = (await caught(save(test.db, 1, body))) as AppError
+      expect(e.code).toBe("BAD_REQUEST")
+      expect(e.message).toMatch(/^Policy refused: guardrails: /)
+      const [row] = await refusedRows(test.db)
+      expect(JSON.stringify(row?.detail)).toContain("invalid_shape")
+      expect(await versions(test.db)).toBe(1)
+      const after = await readPolicy(test.db)
+      expect(after.version).toBe(1)
+      expect(after.policy.guardrails.changeFailRate.limit).toBe(5)
+    } finally {
+      await test.close()
+    }
+  })
+
+  it("policyValueAt reads a path at a version (0 is the defaults, a stored version without a later key reads it as the defaults) and policyPathHistory lists the versions after N that changed a path, oldest first", async () => {
+    const test = await createHqTestDb()
+    try {
+      const day = (p: PolicyConfig, perDay: number) => ({
+        ...p,
+        attempts: { ...p.attempts, perDay },
+      })
+      let current = structuredClone(DEFAULT_POLICY)
+      const steps: [PolicyConfig, string][] = [
+        [day(current, 25), "founder-a"], // v1 perDay 40 -> 25
+        [
+          { ...day(current, 25), attempts: { ...current.attempts, perDay: 25, perItem: 2 } },
+          "founder-b",
+        ], // v2
+        [day(current, 40), "founder-c"], // v3 perDay 25 -> 40, perItem back to 3
+      ]
+      let version = 0
+      for (const [policy, founderId] of steps) {
+        await save(test.db, version, policy, { founderId, now: at(version * 60) })
+        version += 1
+        current = policy
+      }
+      expect(await policyValueAt(test.db, 0, "attempts.perDay")).toBe(40)
+      expect(await policyValueAt(test.db, 1, "attempts.perDay")).toBe(25)
+      expect(await policyValueAt(test.db, 2, "attempts.perItem")).toBe(2)
+      expect(await policyValueAt(test.db, 3, "attempts.perDay")).toBe(40)
+      expect(await policyValueAt(test.db, 3, "guardrails.changeFailRate.limit")).toBe(10)
+      expect(await policyValueAt(test.db, 4, "attempts.perDay")).toBeUndefined()
+      expect(await policyValueAt(test.db, 1, "attempts.nope")).toBeUndefined()
+      expect(await policyValueAt(test.db, -1, "attempts.perDay")).toBeUndefined()
+      // perDay changed at 1 and (back) at 3; perItem at 2 and back at 3
+      expect(await policyPathHistory(test.db, "attempts.perDay", 0)).toEqual([
+        { version: 1, by: "founder-a" },
+        { version: 3, by: "founder-c" },
+      ])
+      expect(await policyPathHistory(test.db, "attempts.perDay", 1)).toEqual([
+        { version: 3, by: "founder-c" },
+      ])
+      expect(await policyPathHistory(test.db, "attempts.perDay", 3)).toEqual([])
+      expect(await policyPathHistory(test.db, "attempts.perItem", 0)).toEqual([
+        { version: 2, by: "founder-b" },
+        { version: 3, by: "founder-c" },
+      ])
+      expect(await policyPathHistory(test.db, "autonomy.sentry", 0)).toEqual([])
+    } finally {
+      await test.close()
+    }
+  })
+})
+
+describe("policyPathHistory over a stored config that is not an object", () => {
+  it("lists a stored string and a stored number, and the founder's repair after each, for every path (a change at the root touches all)", async () => {
+    const test = await createHqTestDb()
+    try {
+      const raw = (version: number, config: unknown) =>
+        test.db.insert(autonomyPolicies).values({
+          version,
+          config: config as PolicyConfig,
+          createdAt: at(version),
+          createdBy: "writer",
+        })
+      const repair = (version: number, by: string) =>
+        savePolicy(test.db, {
+          baseVersion: version,
+          replaceUnreadable: version,
+          policy: withLevel({ sentry: "open_pr" }),
+          founderId: by,
+          decisions: FOUNDER_DECISIONS,
+          now: at(version + 1),
+        })
+      await save(test.db, 0, withLevel({ sentry: "open_pr" }), { founderId: "f-1" }) // v1
+      await raw(2, "garbage") // v2: a string
+      await repair(2, "f-2") // v3: the repair, the same values as v1
+      await raw(4, 7) // v4: a number
+      await repair(4, "f-3") // v5: the repair
+      for (const path of [
+        "autonomy.sentry",
+        "attempts.perDay",
+        "guardrails.changeFailRate.limit",
+      ]) {
+        expect(await policyPathHistory(test.db, path, 1), path).toEqual([
+          { version: 2, by: "writer" },
+          { version: 3, by: "f-2" },
+          { version: 4, by: "writer" },
+          { version: 5, by: "f-3" },
+        ])
+        expect(await policyPathHistory(test.db, path, 3), path).toEqual([
+          { version: 4, by: "writer" },
+          { version: 5, by: "f-3" },
+        ])
+        expect(await policyPathHistory(test.db, path, 5), path).toEqual([])
+      }
+    } finally {
+      await test.close()
+    }
+  })
+})
+
 describe("an unreadable stored policy", () => {
   it("a stored {} throws PolicyUnreadable, never the defaults", async () => {
     const test = await createHqTestDb()
@@ -532,6 +787,34 @@ describe("an unreadable stored policy", () => {
       (p) => ({ ...p, flags: { ...p.flags, defaultAfterMinutes: 4 } }),
     ],
     ["an unknown level", (p) => ({ ...p, autonomy: { ...p.autonomy, sentry: "yolo" } })],
+    ["guardrails stored as null", (p) => ({ ...p, guardrails: null })],
+    [
+      "a guardrails key missing one id (never filled per id)",
+      (p) => ({
+        ...p,
+        guardrails: { ...p.guardrails, reworkRate: undefined },
+      }),
+    ],
+    [
+      "a guardrail limit above its range",
+      (p) => ({
+        ...p,
+        guardrails: {
+          ...p.guardrails,
+          changeFailRate: { ...p.guardrails.changeFailRate, limit: 500 },
+        },
+      }),
+    ],
+    [
+      "a guardrail with its direction flipped",
+      (p) => ({
+        ...p,
+        guardrails: {
+          ...p.guardrails,
+          changeFailRate: { ...p.guardrails.changeFailRate, direction: "min" },
+        },
+      }),
+    ],
   ]
   it("each broken stored config throws PolicyUnreadable: the newest version decides, so one database holds them all in turn", async () => {
     const test = await createHqTestDb()

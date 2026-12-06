@@ -1375,6 +1375,7 @@ describe("the design operations (real Postgres via PGlite)", () => {
             "autonomy",
             "intent",
             "designs",
+            "tuning",
           ].sort(),
         )
       }

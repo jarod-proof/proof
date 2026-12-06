@@ -22,6 +22,7 @@ import { activeGoalCount } from "./goals"
 import { readPause } from "./pause"
 import { type Allowance, readAllowance } from "./spend"
 import { specsAwaitingItems } from "./specs"
+import { tuningWaitingCount } from "./tuning-proposals"
 import { workTablesExist } from "./work-available"
 import { workBoard } from "./work-board"
 
@@ -51,6 +52,8 @@ export interface FactoryStatusRow {
    * moved version still counts.
    */
   designs: { waitingForYou: number }
+  /** Experiments waiting for or failing back to a founder, and pending promotions (0 before the tuning tables exist). */
+  tuning: { waitingForYou: number }
 }
 
 /**
@@ -107,5 +110,6 @@ export async function factoryStatus(db: Database, now: Date): Promise<FactorySta
       pickup: PICKUP_MODE,
     },
     designs: { waitingForYou: await designWaitingCount(db, now) },
+    tuning: { waitingForYou: await tuningWaitingCount(db) },
   }
 }

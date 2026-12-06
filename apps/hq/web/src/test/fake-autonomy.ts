@@ -11,6 +11,7 @@ import {
   SIGNAL_CLASSES,
 } from "../../../src/policy/constants"
 import { diffPolicy } from "../../../src/policy/diff"
+import { DEFAULT_GUARDRAILS, GUARDRAIL_IDS, type GuardrailId } from "../../../src/policy/guardrails"
 import { autopilotOf, effectiveLevel, evaluateMerge } from "../../../src/policy/evaluate"
 import {
   computeUnlocks,
@@ -138,6 +139,28 @@ export const policyConfigStrict = z.strictObject({
     >,
   ),
   sandboxTools: z.array(z.string()),
+  guardrails: z.strictObject(
+    Object.fromEntries(
+      GUARDRAIL_IDS.map((id) => [
+        id,
+        z.strictObject({
+          kind: z.enum(["guardrail", "target"]),
+          direction: z.enum(["max", "min"]),
+          limit: z.number(),
+        }),
+      ]),
+    ) as Record<
+      GuardrailId,
+      z.ZodObject<
+        {
+          kind: z.ZodEnum<{ guardrail: "guardrail"; target: "target" }>
+          direction: z.ZodEnum<{ max: "max"; min: "min" }>
+          limit: z.ZodNumber
+        },
+        z.core.$strict
+      >
+    >,
+  ),
 })
 
 export const autonomyPolicyStrict = z.strictObject({
@@ -606,9 +629,13 @@ export function autonomyRoutes(env: Env) {
       return bad(headline, lines.join("\n"))
     }
     // Over an unreadable version the baseline is the stored garbage, which has none of the keys
-    // (hq diffs against it as it is): every leaf is a change with no `before`.
+    // (hq diffs against it as it is): every leaf is a change with no `before`. The one key hq fills
+    // when a stored version lacks it (the guardrails, as the defaults) is not a change. hq fills it
+    // only for an object-shaped stored config (`fillAddedKeys` returns anything else as it is).
     const changes = diffPolicy(
-      broken ? ({} as PolicyConfig) : (a.policy as PolicyConfig),
+      broken
+        ? ({ guardrails: structuredClone(DEFAULT_GUARDRAILS) } as PolicyConfig)
+        : (a.policy as PolicyConfig),
       checked.policy,
     )
     if (changes.length === 0 && !broken) {
