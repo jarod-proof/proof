@@ -160,10 +160,8 @@ describe("pickup", () => {
     expect(content).toContain("No schedule starts this")
     expect(readdirSync(join(AGENT, "schedules")).sort()).toEqual([
       "nightly-digest.ts",
-      "readiness-probes.ts",
+      "sweeps.ts",
       "tuner.ts",
-      "tuning-sweep.ts",
-      "work-sweep.ts",
     ])
     expect(readdirSync(join(AGENT, "lib/intent")).sort()).toEqual(["drafters.ts"])
   })

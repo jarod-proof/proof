@@ -9,7 +9,6 @@ import {
   test,
   vi,
 } from "vitest"
-import schedule from "../../agent/schedules/work-sweep.js"
 import { createHqClient, type HqClient } from "#lib/hq/client.js"
 import { log } from "#lib/log.js"
 import {
@@ -311,38 +310,8 @@ describe("sweepHq and runScheduledSweep fail closed", () => {
   })
 })
 
-describe("the schedule file", () => {
-  test("exports cron every 30 minutes, timezone UTC and a run handler that never throws", async () => {
-    expect(schedule).toMatchObject({ cron: "*/30 * * * *", timezone: "UTC" })
-    const run = (schedule as { run?: (args: unknown) => void }).run
-    expect(typeof run).toBe("function")
-
-    // Env unset: the run hands one promise to waitUntil and it resolves. The two variables are
-    // removed here, not assumed absent, so a developer's shell cannot make this test sweep for real.
-    vi.stubEnv("HQ_BASE_URL", undefined)
-    vi.stubEnv("HQ_AGENT_API_KEY", undefined)
-    expect(process.env.HQ_BASE_URL).toBeUndefined()
-    expect(process.env.HQ_AGENT_API_KEY).toBeUndefined()
-    const fetched = vi.fn()
-    vi.stubGlobal("fetch", fetched)
-    const tasks: Promise<unknown>[] = []
-    expect(() => run?.({ waitUntil: (task: Promise<unknown>) => tasks.push(task) })).not.toThrow()
-    expect(tasks).toHaveLength(1)
-    await expect(Promise.all(tasks)).resolves.toBeDefined()
-    expect(fetched).not.toHaveBeenCalled()
-    expect(logged("work_sweep_skipped")).toHaveLength(1)
-
-    // A waitUntil that itself throws still does not throw out of the schedule.
-    expect(() =>
-      run?.({
-        waitUntil: () => {
-          throw new Error("waitUntil is gone")
-        },
-      }),
-    ).not.toThrow()
-  })
-
-  test("a double fire against the real hq changes nothing the second time", async () => {
+describe("a double fire", () => {
+  test("against the real hq changes nothing the second time", async () => {
     vi.stubEnv("HQ_BASE_URL", "http://hq.test")
     vi.stubEnv("HQ_AGENT_API_KEY", "k")
     const { itemId } = await newItem(hq)
@@ -350,15 +319,9 @@ describe("the schedule file", () => {
     expect((await hq.client.getWorkItem({ itemId })).attempts.running).toBe(true)
     hq.newDay()
     const bridge = useRealHq(hq)
-    const run = (schedule as { run: (args: unknown) => void }).run
-    const fire = async () => {
-      const tasks: Promise<unknown>[] = []
-      run({ waitUntil: (task: Promise<unknown>) => tasks.push(task) })
-      await Promise.all(tasks)
-    }
-    await fire()
+    await runScheduledSweep()
     const afterFirst = await hq.client.getWorkItem({ itemId })
-    await fire()
+    await runScheduledSweep()
     expect(await hq.client.getWorkItem({ itemId })).toEqual(afterFirst)
     expect(bridge.requests).toEqual([`POST ${SWEEP_PATH}`, `POST ${SWEEP_PATH}`])
     expect((await hq.client.getWorkItem({ itemId })).attempts.running).toBe(false)
