@@ -9,8 +9,8 @@ import {
   test,
   vi,
 } from "vitest"
-import schedule from "../../agent/schedules/tuning-sweep.js"
 import { log } from "#lib/log.js"
+import { runScheduledTuningSweep } from "#lib/tuning/sweep.js"
 import { createHqFixture, type HqFixture } from "../hq/hq-fixture.js"
 import { useRealHq } from "../work/attempts-support.js"
 
@@ -38,23 +38,12 @@ afterEach(() => {
 })
 
 const SWEEP_PATH = "/v1/experiments/sweep"
-const run = (schedule as { run: (args: unknown) => void }).run
 const logged = (message: string) => warn.mock.calls.filter(([m]) => m === message)
 
-/** Fires the schedule once and waits for the one task it hands to waitUntil. */
-async function fire(): Promise<void> {
-  const tasks: Promise<unknown>[] = []
-  run({ waitUntil: (task: Promise<unknown>) => tasks.push(task) })
-  expect(tasks).toHaveLength(1)
-  await Promise.all(tasks)
-}
+/** Runs one fire of the sweep, as the merged `sweeps` schedule does. */
+const fire = runScheduledTuningSweep
 
 describe("the tuning sweep schedule", () => {
-  test("its cron is every 30 minutes in UTC (hq has no cron: this is the sweep's only caller)", () => {
-    expect(schedule).toMatchObject({ cron: "*/30 * * * *", timezone: "UTC" })
-    expect(typeof run).toBe("function")
-  })
-
   test("it calls the sweep once, on the agent's key, and a clean answer logs nothing", async () => {
     const bridge = useRealHq(hq)
     await fire()
@@ -150,16 +139,5 @@ describe("the tuning sweep schedule", () => {
     )
     await fire()
     expect(warn).toHaveBeenCalledWith("tuning_sweep_revert_failed", { experiments: ["exp-1"] })
-  })
-
-  test("a waitUntil that throws still does not throw out of the schedule", () => {
-    vi.stubEnv("HQ_BASE_URL", undefined)
-    expect(() =>
-      run({
-        waitUntil: () => {
-          throw new Error("waitUntil is gone")
-        },
-      }),
-    ).not.toThrow()
   })
 })

@@ -1,7 +1,6 @@
 import { agentEnv } from "@proof/env/agent"
-import { defineSchedule } from "eve/schedules"
-import { createHqClient, HqError } from "../lib/hq/client.js"
-import { log } from "../lib/log.js"
+import { createHqClient, HqError } from "../hq/client.js"
+import { log } from "../log.js"
 
 /**
  * The experiment sweep, every 30 minutes (UTC): one call to hq's `run_experiment_sweep`, which
@@ -46,18 +45,14 @@ async function sweepOnce(): Promise<void> {
   }
 }
 
-export default defineSchedule({
-  cron: "*/30 * * * *",
-  timezone: "UTC",
-  run({ waitUntil }) {
-    try {
-      waitUntil(
-        sweepOnce().catch((error: unknown) => {
-          log.warn("tuning_sweep_failed", error)
-        }),
-      )
-    } catch {
-      // Nothing may throw out of a schedule.
-    }
-  },
-})
+/**
+ * What one schedule fire does for the experiment sweep: call hq once, log every failure, never
+ * throw. The merged `sweeps` schedule runs it with the work sweep and the readiness probes.
+ */
+export async function runScheduledTuningSweep(): Promise<void> {
+  try {
+    await sweepOnce()
+  } catch (error) {
+    log.warn("tuning_sweep_failed", error)
+  }
+}

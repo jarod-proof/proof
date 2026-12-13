@@ -17,7 +17,6 @@ import {
   runScheduledReadinessProbes,
 } from "#lib/readiness/run.js"
 import { createReadinessGitHub } from "#lib/readiness/github.js"
-import schedule from "../../agent/schedules/readiness-probes.js"
 import { createHqFixture, type HqFixture } from "../hq/hq-fixture.js"
 import { FULL_REPO, ghOver, NOW, restFake } from "./support.js"
 
@@ -445,55 +444,5 @@ describe("the scheduled fire", () => {
     expect(defaultReadinessDeps()).toBeNull()
     vi.stubEnv("HQ_BASE_URL", "http://hq.test")
     expect(defaultReadinessDeps()).toBeNull()
-  })
-})
-
-describe("the schedule file", () => {
-  const fire = async (sched: unknown, waitUntil: (task: Promise<unknown>) => void) =>
-    (sched as { run: (args: unknown) => void }).run({ waitUntil })
-
-  test("exports cron every 30 minutes, timezone UTC and a run handler", () => {
-    expect(schedule).toMatchObject({ cron: "*/30 * * * *", timezone: "UTC" })
-    expect(typeof (schedule as { run?: unknown }).run).toBe("function")
-  })
-
-  test("with the environment unset it hands waitUntil one promise that resolves and sends no request", async () => {
-    vi.stubEnv("HQ_BASE_URL", undefined)
-    vi.stubEnv("HQ_AGENT_API_KEY", undefined)
-    const fetched = vi.fn()
-    vi.stubGlobal("fetch", fetched)
-    const tasks: Promise<unknown>[] = []
-    await fire(schedule, (task) => tasks.push(task))
-    expect(tasks).toHaveLength(1)
-    await expect(Promise.all(tasks)).resolves.toBeDefined()
-    expect(fetched).not.toHaveBeenCalled()
-  })
-
-  test("a waitUntil that throws still does not throw out of the schedule", async () => {
-    await expect(
-      fire(schedule, () => {
-        throw new Error("waitUntil is gone")
-      }),
-    ).resolves.toBeUndefined()
-  })
-
-  test("the handler swallows a run that rejects and a run that throws before returning a promise", async () => {
-    for (const impl of [
-      () => Promise.reject(new Error("rejected")),
-      () => {
-        throw new Error("thrown")
-      },
-    ]) {
-      vi.resetModules()
-      vi.doMock("#lib/readiness/run.js", () => ({
-        runScheduledReadinessProbes: impl,
-        defaultReadinessDeps: () => null,
-      }))
-      const { default: sched } = await import("../../agent/schedules/readiness-probes.js")
-      const tasks: Promise<unknown>[] = []
-      await expect(fire(sched, (task) => tasks.push(task))).resolves.toBeUndefined()
-      await expect(Promise.all(tasks)).resolves.toBeDefined()
-      vi.doUnmock("#lib/readiness/run.js")
-    }
   })
 })
